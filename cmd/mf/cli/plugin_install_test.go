@@ -273,8 +273,9 @@ func newRelease(t *testing.T, name string) *release {
 }
 
 // publish serves binary at tag ("" for every tag). corruptChecksum publishes
-// a checksum that does not match the archive.
-func (r *release) publish(tag string, binary []byte, corruptChecksum bool) {
+// a checksum that does not match the archive; noChecksums publishes no
+// checksums file, so the release is unverified.
+func (r *release) publish(tag string, binary []byte, corruptChecksum, noChecksums bool) {
 	r.t.Helper()
 	archive := tarGz(r.t, registry.New(registry.Env{GOOS: runtime.GOOS}).ExecutableName(r.name), binary)
 	sum := sha256.Sum256(archive)
@@ -283,18 +284,7 @@ func (r *release) publish(tag string, binary []byte, corruptChecksum bool) {
 		digest = strings.Repeat("0", 64)
 	}
 	r.mu.Lock()
-	r.byTag[tag] = servedArchive{archive: archive, digest: digest}
-	r.mu.Unlock()
-}
-
-// publishUnverified serves binary at tag with no checksums file.
-func (r *release) publishUnverified(tag string, binary []byte) {
-	r.t.Helper()
-	r.publish(tag, binary, false)
-	r.mu.Lock()
-	served := r.byTag[tag]
-	served.noChecksums = true
-	r.byTag[tag] = served
+	r.byTag[tag] = servedArchive{archive: archive, digest: digest, noChecksums: noChecksums}
 	r.mu.Unlock()
 }
 
@@ -307,7 +297,7 @@ func (r *release) metadata() string {
 func releaseServer(t *testing.T, name string, binary []byte, corruptChecksum bool) *release {
 	t.Helper()
 	rel := newRelease(t, name)
-	rel.publish("", binary, corruptChecksum)
+	rel.publish("", binary, corruptChecksum, false)
 	return rel
 }
 
