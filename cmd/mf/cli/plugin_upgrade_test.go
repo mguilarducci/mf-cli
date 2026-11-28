@@ -362,3 +362,62 @@ func TestPluginUpgradeNamedUpgradesOnlyThose(t *testing.T) {
 		t.Errorf("output mentions beta, which was not named:\nstdout: %s\nstderr: %s", out, errOut)
 	}
 }
+
+func TestPluginUpgradeContinuesPastAFailure(t *testing.T) {
+	reg, fs := installedAtV1(t, "alpha", "beta", "gamma")
+	fs["beta"].release(t, "v0.3.0", "three", true)
+
+	out, errOut, err := runMFSplit(t, reg, "plugin", "upgrade")
+	if err == nil {
+		t.Fatalf("upgrade succeeded; want an error for beta\nstdout: %s\nstderr: %s", out, errOut)
+	}
+	if !strings.Contains(err.Error(), `"beta"`) || !strings.Contains(err.Error(), "checksum mismatch") {
+		t.Errorf("upgrade err = %v; want beta's checksum mismatch", err)
+	}
+	for name, want := range map[string]string{"alpha": "v0.2.0", "beta": "v0.1.0", "gamma": "v0.2.0"} {
+		if got := fs[name].listedTag(t); got != want {
+			t.Errorf("%s VERSION = %q; want %s", name, got, want)
+		}
+	}
+	if !strings.Contains(out, "Summary: 2 upgraded, 0 up to date, 0 skipped, 1 failed") {
+		t.Errorf("stdout = %q; want the summary reporting beta's failure", out)
+	}
+}
+
+func TestPluginUpgradeAllSucceededOrUpToDateExitsZero(t *testing.T) {
+	reg, fs := installedAtV1(t, "alpha", "beta")
+	if _, _, err := runMFSplit(t, reg, "plugin", "upgrade", "alpha"); err != nil {
+		t.Fatalf("upgrade alpha: %v", err)
+	}
+
+	out, errOut, err := runMFSplit(t, reg, "plugin", "upgrade")
+	if err != nil {
+		t.Fatalf("upgrade: %v\nstdout: %s\nstderr: %s", err, out, errOut)
+	}
+	if !strings.Contains(out, "Summary: 1 upgraded, 1 up to date, 0 skipped, 0 failed") {
+		t.Errorf("stdout = %q; want one upgraded and one up to date", out)
+	}
+	if got := fs["beta"].listedTag(t); got != "v0.2.0" {
+		t.Errorf("beta VERSION = %q; want v0.2.0", got)
+	}
+}
+
+func TestPluginUpgradeNothingToUpgrade(t *testing.T) {
+	t.Parallel()
+	reg := registry.New(registry.Env{PluginDir: t.TempDir(), GOOS: runtime.GOOS})
+	local := writeExecutable(t, filepath.Join(t.TempDir(), "mf-devlocal"))
+	if out, err := runMF(t, reg, "plugin", "install", local); err != nil {
+		t.Fatalf("install local: %v (%s)", err, out)
+	}
+
+	out, errOut, err := runMFSplit(t, reg, "plugin", "upgrade")
+	if err != nil {
+		t.Fatalf("upgrade: %v\nstdout: %s\nstderr: %s", err, out, errOut)
+	}
+	if !strings.Contains(out, "Nothing to upgrade") {
+		t.Errorf("stdout = %q; want nothing to upgrade", out)
+	}
+	if strings.Contains(out, "Summary") {
+		t.Errorf("stdout = %q; an empty run prints no summary", out)
+	}
+}
