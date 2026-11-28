@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -24,6 +25,8 @@ const (
 	installScriptURL   = "https://raw.githubusercontent.com/" + mfRepo + "/main/scripts/install.sh"
 	maxReleaseAPISize  = 1 << 20
 	installScriptShell = "/bin/bash"
+	releasesPageURL    = "https://github.com/" + mfRepo + "/releases"
+	devVersion         = "dev"
 )
 
 // UpgradeEnv is what `mf upgrade` depends on from the outside world, so tests
@@ -38,6 +41,8 @@ type UpgradeEnv struct {
 	Executable func() (string, error)
 	// Version is the running mf's version, as `mf --version` prints it.
 	Version string
+	// GOOS is the operating system mf runs on.
+	GOOS string
 }
 
 // DefaultUpgradeEnv is the production UpgradeEnv.
@@ -47,6 +52,7 @@ func DefaultUpgradeEnv() UpgradeEnv {
 		ScriptURL:      installScriptURL,
 		Executable:     resolvedExecutable,
 		Version:        versioninfo.Version,
+		GOOS:           runtime.GOOS,
 	}
 }
 
@@ -69,8 +75,13 @@ func newUpgradeCmd(env UpgradeEnv) *cobra.Command {
 		Short: "Upgrade mf to the latest release",
 		Long: `Upgrade mf to the latest GitHub release.
 
-mf upgrade works on an mf installed by install.sh into ~/.local/bin. It
-checks the latest release and, if it is newer, downloads install.sh over HTTPS
+mf upgrade works on an mf installed by install.sh into ~/.local/bin, or
+into $MF_INSTALL_DIR when that variable is set. An mf anywhere else is
+refused; reinstall it with install.sh. A dev build counts as an unknown
+version and is always offered the latest release. Windows is not supported;
+download the release from https://github.com/mguilarducci/mf-cli/releases.
+
+It checks the latest release and, if it is newer, downloads install.sh over HTTPS
 and runs it with the release tag and the directory of the running mf, then
 checks that the new binary reports that release.
 
@@ -88,6 +99,9 @@ func runUpgrade(cmd *cobra.Command, env UpgradeEnv) error {
 	ctx := cmd.Context()
 	out := cmd.OutOrStdout()
 
+	if env.GOOS == windowsGOOS {
+		return fmt.Errorf("mf upgrade does not support Windows; download the latest release from %s", releasesPageURL)
+	}
 	exe, err := env.Executable()
 	if err != nil {
 		return err
@@ -96,7 +110,7 @@ func runUpgrade(cmd *cobra.Command, env UpgradeEnv) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "Detected mf %s (install.sh install) at %s\n", env.Version, exe)
+	fmt.Fprintf(out, "Detected mf %s (install.sh install) at %s\n", detectedVersion(env.Version), exe)
 
 	tag, err := latestReleaseTag(ctx, env.ReleasesAPIURL)
 	if err != nil {
@@ -125,11 +139,25 @@ func runUpgrade(cmd *cobra.Command, env UpgradeEnv) error {
 	return nil
 }
 
+// detectedVersion describes version for the "Detected mf" line; a dev
+// build has an unknown version.
+func detectedVersion(version string) string {
+	if isDevVersion(version) {
+		return version + " (an unknown version)"
+	}
+	return version
+}
+
+func isDevVersion(version string) bool { return version == devVersion }
+
 // installShDir returns the directory of exe when it is an install.sh
-// install: mf inside ~/.local/bin.
+// install: mf inside ~/.local/bin, or inside $MF_INSTALL_DIR when it is set.
 func installShDir(exe string) (string, error) {
 	dir := filepath.Dir(exe)
 	if filepath.Base(exe) == "mf" {
+		if custom := os.Getenv("MF_INSTALL_DIR"); custom != "" && samePath(dir, custom) {
+			return dir, nil
+		}
 		if home, err := os.UserHomeDir(); err == nil && samePath(dir, filepath.Join(home, ".local", "bin")) {
 			return dir, nil
 		}
@@ -155,8 +183,13 @@ func latestReleaseTag(ctx context.Context, apiURL string) (string, error) {
 		return "", fmt.Errorf("could not resolve the latest release: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("could not resolve the latest release (HTTP %d)", resp.StatusCode)
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusForbidden, http.StatusTooManyRequests:
+		// Same wording as install.sh.
+		return "", fmt.Errorf("GitHub's API rate limit is exhausted (HTTP %d). Wait and re-run, or pass --version vX.Y.Z", resp.StatusCode)
+	default:
+		return "", fmt.Errorf("could not resolve the latest release (HTTP %d); releases: %s", resp.StatusCode, releasesPageURL)
 	}
 	var release struct {
 		TagName string `json:"tag_name"`

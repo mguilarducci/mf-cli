@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -27,8 +28,12 @@ type upgradeHarness struct {
 	script     string
 	scriptHits atomic.Int32
 	// version is the running mf's version.
-	version       string
+	version string
+	// goos is the OS mf upgrade believes it runs on.
+	goos          string
 	scriptHandler http.HandlerFunc
+	// releaseStatus, when non-zero, is the status the Releases API answers.
+	releaseStatus int
 }
 
 // fakeInstallScript checks it was called with --version <tag> --dir <dir>,
@@ -55,7 +60,14 @@ func newUpgradeHarness(t *testing.T, latestTag string) *upgradeHarness {
 	}
 	t.Setenv("HOME", home)
 	t.Setenv("MF_INSTALL_DIR", "")
-	h := &upgradeHarness{t: t, latestTag: latestTag, version: "0.1.0", installDir: filepath.Join(home, ".local", "bin")}
+	return newUpgradeHarnessIn(t, latestTag, filepath.Join(home, ".local", "bin"))
+}
+
+// newUpgradeHarnessIn is newUpgradeHarness with mf installed in installDir.
+// HOME must already be set.
+func newUpgradeHarnessIn(t *testing.T, latestTag, installDir string) *upgradeHarness {
+	t.Helper()
+	h := &upgradeHarness{t: t, latestTag: latestTag, version: "0.1.0", goos: "linux", installDir: installDir}
 	h.exe = filepath.Join(h.installDir, "mf")
 	if err := os.MkdirAll(h.installDir, 0o750); err != nil {
 		t.Fatal(err)
@@ -67,6 +79,10 @@ func newUpgradeHarness(t *testing.T, latestTag string) *upgradeHarness {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/repos/mguilarducci/mf-cli/releases/latest", func(w http.ResponseWriter, _ *http.Request) {
+		if h.releaseStatus != 0 {
+			w.WriteHeader(h.releaseStatus)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprintf(w, `{"tag_name": %q}`, h.latestTag)
 	})
@@ -91,6 +107,7 @@ func (h *upgradeHarness) env() UpgradeEnv {
 		ScriptURL:      h.server.URL + "/install.sh",
 		Executable:     func() (string, error) { return h.exe, nil },
 		Version:        h.version,
+		GOOS:           h.goos,
 	}
 }
 
@@ -214,9 +231,111 @@ func TestUpgradeHelp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"install.sh", "~/.local/bin", "--yes", "mf plugin upgrade"} {
+	for _, want := range []string{"install.sh", "~/.local/bin", "$MF_INSTALL_DIR", "dev build", "Windows", "--yes", "mf plugin upgrade"} {
 		if !strings.Contains(help, want) {
 			t.Errorf("mf upgrade --help lacks %q:\n%s", want, help)
 		}
+	}
+}
+
+func TestUpgradeInstallsIntoMFInstallDir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
+	h := newUpgradeHarnessIn(t, "v0.2.0", filepath.Join(dir, "custom-bin"))
+	t.Setenv("MF_INSTALL_DIR", h.installDir)
+
+	stdout, stderr, err := h.run("upgrade", "--yes")
+	if err != nil {
+		t.Fatalf("mf upgrade --yes: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "mf upgrade complete: v0.2.0 installed to "+h.exe) {
+		t.Errorf("stdout = %q; want the upgrade to complete in $MF_INSTALL_DIR", stdout)
+	}
+	data, err := os.ReadFile(h.exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "mf version 0.2.0") {
+		t.Errorf("installed mf = %q; want the binary the script wrote", data)
+	}
+}
+
+func TestUpgradeRefusesUnsupportedInstallation(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("MF_INSTALL_DIR", "")
+	h := newUpgradeHarnessIn(t, "v0.2.0", filepath.Join(t.TempDir(), "usr", "local", "bin"))
+
+	stdout, _, err := h.run("upgrade", "--yes")
+	want := "unsupported installation at " + h.exe + "; reinstall with install.sh"
+	if err == nil || err.Error() != want {
+		t.Fatalf("mf upgrade --yes error = %v; want %q\nstdout:\n%s", err, want, stdout)
+	}
+	if n := h.scriptHits.Load(); n != 0 {
+		t.Errorf("install.sh was requested %d times; want none", n)
+	}
+	data, readErr := os.ReadFile(h.exe)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if !strings.Contains(string(data), "0.1.0 (old)") {
+		t.Errorf("mf changed to %q; want it untouched", data)
+	}
+}
+
+func TestUpgradeRefusesWindows(t *testing.T) {
+	h := newUpgradeHarness(t, "v0.2.0")
+	h.goos = "windows"
+
+	stdout, _, err := h.run("upgrade", "--yes")
+	if err == nil || !strings.Contains(err.Error(), "https://github.com/mguilarducci/mf-cli/releases") {
+		t.Fatalf("mf upgrade --yes error = %v; want a refusal naming the releases page\nstdout:\n%s", err, stdout)
+	}
+	if n := h.scriptHits.Load(); n != 0 {
+		t.Errorf("install.sh was requested %d times; want none", n)
+	}
+}
+
+func TestUpgradeReinstallsDevBuild(t *testing.T) {
+	h := newUpgradeHarness(t, "v0.1.0")
+	h.version = "dev"
+
+	stdout, stderr, err := h.run("upgrade", "--yes")
+	if err != nil {
+		t.Fatalf("mf upgrade --yes: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "Detected mf dev (an unknown version) (install.sh install) at "+h.exe) {
+		t.Errorf("stdout = %q; want the detected line to call dev an unknown version", stdout)
+	}
+	if !strings.Contains(stdout, "mf upgrade complete: v0.1.0 installed to "+h.exe) {
+		t.Errorf("stdout = %q; want the release reinstalled", stdout)
+	}
+}
+
+func TestUpgradeReportsReleasesAPIFailures(t *testing.T) {
+	const rateLimit = "GitHub's API rate limit is exhausted (HTTP %d). Wait and re-run, or pass --version vX.Y.Z"
+	for _, tc := range []struct {
+		status int
+		want   string
+	}{
+		{http.StatusForbidden, fmt.Sprintf(rateLimit, http.StatusForbidden)},
+		{http.StatusTooManyRequests, fmt.Sprintf(rateLimit, http.StatusTooManyRequests)},
+		{http.StatusInternalServerError, "could not resolve the latest release (HTTP 500)"},
+	} {
+		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
+			h := newUpgradeHarness(t, "v0.2.0")
+			h.releaseStatus = tc.status
+
+			_, _, err := h.run("upgrade", "--yes")
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("mf upgrade --yes error = %v; want it to contain %q", err, tc.want)
+			}
+			if n := h.scriptHits.Load(); n != 0 {
+				t.Errorf("install.sh was requested %d times; want none", n)
+			}
+		})
 	}
 }
