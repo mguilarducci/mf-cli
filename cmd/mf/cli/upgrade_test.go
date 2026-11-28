@@ -188,7 +188,7 @@ func TestUpgradeRefusesPlaintextRedirectForScript(t *testing.T) {
 	}
 
 	stdout, _, err := h.run("upgrade", "--yes")
-	if err == nil || !strings.Contains(err.Error(), "plaintext") {
+	if err == nil || !strings.Contains(err.Error(), "refusing to download http://mf-upgrade.invalid/install.sh over plaintext HTTP") {
 		t.Fatalf("mf upgrade --yes error = %v; want the plaintext redirect refused\nstdout:\n%s", err, stdout)
 	}
 	data, readErr := os.ReadFile(h.exe)
@@ -218,5 +218,20 @@ func TestUpgradeHelp(t *testing.T) {
 		if !strings.Contains(help, want) {
 			t.Errorf("mf upgrade --help lacks %q:\n%s", want, help)
 		}
+	}
+}
+
+func TestUpgradeRefusesNonHTTPSRedirectForScript(t *testing.T) {
+	h := newUpgradeHarness(t, "v0.2.0")
+	h.scriptHandler = func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "ftp://mf-upgrade.invalid/install.sh", http.StatusFound)
+	}
+
+	stdout, _, err := h.run("upgrade", "--yes")
+	if err == nil || !strings.Contains(err.Error(), "download install.sh") || !strings.Contains(err.Error(), "downloads must use https") {
+		t.Fatalf("mf upgrade --yes error = %v; want the non-HTTPS redirect refused\nstdout:\n%s", err, stdout)
+	}
+	if strings.Contains(err.Error(), "plugin") {
+		t.Errorf("error = %q; an mf upgrade download is not a plugin download", err)
 	}
 }
