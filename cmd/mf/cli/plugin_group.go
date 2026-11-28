@@ -32,7 +32,7 @@ func newPluginGroupCmd(reg *registry.Registry) *cobra.Command {
 with 'mf plugin install', and run it as 'mf <name>'.`,
 		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
-	cmd.AddCommand(newPluginInstallCmd(reg), newPluginListCmd(reg), newPluginRemoveCmd(reg))
+	cmd.AddCommand(newPluginInstallCmd(reg), newPluginListCmd(reg), newPluginUpgradeCmd(reg), newPluginRemoveCmd(reg))
 	return cmd
 }
 
