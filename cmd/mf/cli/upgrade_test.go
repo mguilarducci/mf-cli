@@ -30,6 +30,9 @@ type upgradeHarness struct {
 	// version is the running mf's version.
 	version       string
 	scriptHandler http.HandlerFunc
+	// stdin is what the user types; terminal is whether stdin is a terminal.
+	stdin    string
+	terminal bool
 }
 
 // fakeInstallScript checks it was called with --version <tag> --dir <dir>,
@@ -97,6 +100,7 @@ func (h *upgradeHarness) env() UpgradeEnv {
 		ScriptURL:      h.server.URL + "/install.sh",
 		Executable:     func() (string, error) { return h.exe, nil },
 		Version:        h.version,
+		IsTerminal:     func() bool { return h.terminal },
 	}
 }
 
@@ -108,6 +112,7 @@ func (h *upgradeHarness) run(args ...string) (stdout, stderr string, err error) 
 	var out, errOut bytes.Buffer
 	root.SetOut(&out)
 	root.SetErr(&errOut)
+	root.SetIn(strings.NewReader(h.stdin))
 	root.SetArgs(args)
 	err = root.Execute()
 	return out.String(), errOut.String(), err
@@ -225,6 +230,114 @@ func TestUpgradeHelp(t *testing.T) {
 		if !strings.Contains(help, want) {
 			t.Errorf("mf upgrade --help lacks %q:\n%s", want, help)
 		}
+	}
+}
+
+func TestUpgradePromptAcceptedWithEnter(t *testing.T) {
+	h := newUpgradeHarness(t, "v0.2.0")
+	h.terminal = true
+	h.stdin = "\n"
+
+	stdout, stderr, err := h.run("upgrade")
+	if err != nil {
+		t.Fatalf("mf upgrade: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	command := "curl -fsSL " + h.server.URL + "/install.sh | bash -s -- --version v0.2.0 --dir " + h.installDir
+	prompt := "Upgrade mf v0.1.0 → v0.2.0? [Y/n] "
+	for _, want := range []string{command, prompt, "mf upgrade complete: v0.2.0 installed to " + h.exe} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("stdout lacks %q:\n%s", want, stdout)
+		}
+	}
+	if strings.Index(stdout, prompt) > strings.Index(stdout, "==> installed") {
+		t.Errorf("prompt shown after the script ran:\n%s", stdout)
+	}
+}
+
+func TestUpgradePromptAcceptsYesCaseInsensitively(t *testing.T) {
+	for _, answer := range []string{"y", "Y", "yes", "YES", " Yes "} {
+		t.Run(answer, func(t *testing.T) {
+			h := newUpgradeHarness(t, "v0.2.0")
+			h.terminal = true
+			h.stdin = answer + "\n"
+
+			stdout, stderr, err := h.run("upgrade")
+			if err != nil {
+				t.Fatalf("mf upgrade: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+			}
+			if !strings.Contains(stdout, "mf upgrade complete: v0.2.0") {
+				t.Errorf("stdout = %q; want the upgrade to run", stdout)
+			}
+		})
+	}
+}
+
+func TestUpgradePromptDeclinedInstallsNothing(t *testing.T) {
+	for name, stdin := range map[string]string{"n": "n\n", "no": "no\n", "other": "maybe\n", "closed stdin": ""} {
+		t.Run(name, func(t *testing.T) {
+			h := newUpgradeHarness(t, "v0.2.0")
+			h.terminal = true
+			h.stdin = stdin
+
+			stdout, stderr, err := h.run("upgrade")
+			if err != nil {
+				t.Fatalf("mf upgrade: %v; want exit 0\nstderr:\n%s", err, stderr)
+			}
+			if !strings.Contains(stdout, "Upgrade cancelled") {
+				t.Errorf("stdout = %q; want a cancellation message", stdout)
+			}
+			if n := h.scriptHits.Load(); n != 0 {
+				t.Errorf("install.sh was requested %d times; want none", n)
+			}
+			h.assertOldBinary()
+		})
+	}
+}
+
+func TestUpgradeWithoutTerminalNeedsYes(t *testing.T) {
+	h := newUpgradeHarness(t, "v0.2.0")
+	h.stdin = "y\n"
+
+	stdout, _, err := h.run("upgrade")
+	if err == nil || !strings.Contains(err.Error(), "re-run with --yes") {
+		t.Fatalf("mf upgrade error = %v; want it to say re-run with --yes\nstdout:\n%s", err, stdout)
+	}
+	if n := h.scriptHits.Load(); n != 0 {
+		t.Errorf("install.sh was requested %d times; want none", n)
+	}
+	h.assertOldBinary()
+}
+
+func TestUpgradeYesFlagsSkipPrompt(t *testing.T) {
+	for _, flag := range []string{"--yes", "-y"} {
+		t.Run(flag, func(t *testing.T) {
+			h := newUpgradeHarness(t, "v0.2.0")
+			h.terminal = true
+			h.stdin = "n\n"
+
+			stdout, stderr, err := h.run("upgrade", flag)
+			if err != nil {
+				t.Fatalf("mf upgrade %s: %v\nstderr:\n%s", flag, err, stderr)
+			}
+			if strings.Contains(stdout, "[Y/n]") {
+				t.Errorf("stdout = %q; want no prompt", stdout)
+			}
+			if !strings.Contains(stdout, "mf upgrade complete: v0.2.0") {
+				t.Errorf("stdout = %q; want the upgrade to run", stdout)
+			}
+		})
+	}
+}
+
+// assertOldBinary fails the test if the installed mf was replaced.
+func (h *upgradeHarness) assertOldBinary() {
+	h.t.Helper()
+	data, err := os.ReadFile(h.exe)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "0.1.0 (old)") {
+		h.t.Errorf("installed mf changed to %q; want it untouched", data)
 	}
 }
 
