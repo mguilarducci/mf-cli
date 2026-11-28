@@ -27,12 +27,12 @@ func newPluginGroupCmd(reg *registry.Registry) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "plugin",
 		Aliases: []string{"plugins"},
-		Short:   "Manage mf plugins (install, list, remove)",
+		Short:   "Manage mf plugins (install, list, upgrade, remove)",
 		Long: `A plugin is any executable named mf-<name>. Put it on PATH, or install it
 with 'mf plugin install', and run it as 'mf <name>'.`,
 		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
-	cmd.AddCommand(newPluginInstallCmd(reg), newPluginListCmd(reg), newPluginRemoveCmd(reg))
+	cmd.AddCommand(newPluginInstallCmd(reg), newPluginListCmd(reg), newPluginUpgradeCmd(reg), newPluginRemoveCmd(reg))
 	return cmd
 }
 
