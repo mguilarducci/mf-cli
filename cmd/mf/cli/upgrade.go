@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 
 	"github.com/mguilarducci/mf-cli/cmd/mf/cli/versioninfo"
 )
@@ -38,6 +40,9 @@ type UpgradeEnv struct {
 	Executable func() (string, error)
 	// Version is the running mf's version, as `mf --version` prints it.
 	Version string
+	// IsTerminal reports whether stdin is a terminal a user can answer the
+	// confirmation prompt from.
+	IsTerminal func() bool
 }
 
 // DefaultUpgradeEnv is the production UpgradeEnv.
@@ -47,6 +52,7 @@ func DefaultUpgradeEnv() UpgradeEnv {
 		ScriptURL:      installScriptURL,
 		Executable:     resolvedExecutable,
 		Version:        versioninfo.Version,
+		IsTerminal:     func() bool { return term.IsTerminal(int(os.Stdin.Fd())) },
 	}
 }
 
@@ -74,17 +80,22 @@ checks the latest release and, if it is newer, downloads install.sh over HTTPS
 and runs it with the release tag and the directory of the running mf, then
 checks that the new binary reports that release.
 
+Before installing, it shows the equivalent shell command and asks
+"Upgrade mf <from> → <to>? [Y/n]". Press Enter or answer y to upgrade; any
+other answer cancels. When stdin is not a terminal, pass --yes (-y) to upgrade
+without asking.
+
 Plugins are upgraded separately, with mf plugin upgrade.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runUpgrade(cmd, env)
+			return runUpgrade(cmd, env, yes)
 		},
 	}
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "upgrade without asking for confirmation")
 	return cmd
 }
 
-func runUpgrade(cmd *cobra.Command, env UpgradeEnv) error {
+func runUpgrade(cmd *cobra.Command, env UpgradeEnv, yes bool) error {
 	ctx := cmd.Context()
 	out := cmd.OutOrStdout()
 
@@ -108,6 +119,17 @@ func runUpgrade(cmd *cobra.Command, env UpgradeEnv) error {
 		return nil
 	}
 
+	if !yes {
+		ok, err := confirmUpgrade(cmd, env, tag, dir)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			fmt.Fprintln(out, "Upgrade cancelled; nothing was installed.")
+			return nil
+		}
+	}
+
 	script, err := httpGetSmall(ctx, env.ScriptURL)
 	if err != nil {
 		return fmt.Errorf("download install.sh: %w", err)
@@ -123,6 +145,31 @@ func runUpgrade(cmd *cobra.Command, env UpgradeEnv) error {
 	fmt.Fprintf(out, "mf upgrade complete: %s installed to %s\n", tag, installed)
 	fmt.Fprintln(out, "Run `mf plugin upgrade` to update plugins.")
 	return nil
+}
+
+// confirmUpgrade shows the equivalent shell command and asks the user to
+// confirm. An empty answer, "y" or "yes" confirms.
+func confirmUpgrade(cmd *cobra.Command, env UpgradeEnv, tag, dir string) (bool, error) {
+	if env.IsTerminal == nil || !env.IsTerminal() {
+		return false, errors.New("stdin is not a terminal, so mf upgrade cannot ask for confirmation; re-run with --yes")
+	}
+	out := cmd.OutOrStdout()
+	fmt.Fprintf(out, "This runs: curl -fsSL %s | bash -s -- --version %s --dir %s\n", env.ScriptURL, tag, dir)
+	fmt.Fprintf(out, "Upgrade mf %s → %s? [Y/n] ", env.Version, tag)
+	answer, err := bufio.NewReader(cmd.InOrStdin()).ReadString('\n')
+	if errors.Is(err, io.EOF) && answer == "" {
+		// Ctrl-D, or stdin closed: no answer is not a yes.
+		fmt.Fprintln(out)
+		return false, nil
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false, fmt.Errorf("read the confirmation: %w", err)
+	}
+	switch strings.ToLower(strings.TrimSpace(answer)) {
+	case "", "y", "yes":
+		return true, nil
+	}
+	return false, nil
 }
 
 // installShDir returns the directory of exe when it is an install.sh
