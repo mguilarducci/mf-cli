@@ -1,0 +1,216 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/mguilarducci/mf-cli/cmd/mf/cli/versioninfo"
+)
+
+const (
+	mfRepo             = "mguilarducci/mf-cli"
+	githubAPIURL       = "https://api.github.com"
+	installScriptURL   = "https://raw.githubusercontent.com/" + mfRepo + "/main/scripts/install.sh"
+	maxReleaseAPISize  = 1 << 20
+	installScriptShell = "/bin/bash"
+)
+
+// UpgradeEnv is what `mf upgrade` depends on from the outside world, so tests
+// can point it at a local server and a temporary install.
+type UpgradeEnv struct {
+	// ReleasesAPIURL is the GitHub API base URL; the latest release is read
+	// from <ReleasesAPIURL>/repos/mguilarducci/mf-cli/releases/latest.
+	ReleasesAPIURL string
+	// ScriptURL is where install.sh is downloaded from.
+	ScriptURL string
+	// Executable returns the path of the running mf, symlinks resolved.
+	Executable func() (string, error)
+	// Version is the running mf's version, as `mf --version` prints it.
+	Version string
+}
+
+// DefaultUpgradeEnv is the production UpgradeEnv.
+func DefaultUpgradeEnv() UpgradeEnv {
+	return UpgradeEnv{
+		ReleasesAPIURL: githubAPIURL,
+		ScriptURL:      installScriptURL,
+		Executable:     resolvedExecutable,
+		Version:        versioninfo.Version,
+	}
+}
+
+func resolvedExecutable() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("find the running mf: %w", err)
+	}
+	resolved, err := filepath.EvalSymlinks(exe)
+	if err != nil {
+		return "", fmt.Errorf("resolve %s: %w", exe, err)
+	}
+	return resolved, nil
+}
+
+func newUpgradeCmd(env UpgradeEnv) *cobra.Command {
+	var yes bool
+	cmd := &cobra.Command{
+		Use:   "upgrade",
+		Short: "Upgrade mf to the latest release",
+		Long: `Upgrade mf to the latest GitHub release.
+
+mf upgrade works on an mf installed by install.sh into ~/.local/bin. It
+checks the latest release and, if it is newer, downloads install.sh over HTTPS
+and runs it with the release tag and the directory of the running mf, then
+checks that the new binary reports that release.
+
+Plugins are upgraded separately, with mf plugin upgrade.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runUpgrade(cmd, env)
+		},
+	}
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "upgrade without asking for confirmation")
+	return cmd
+}
+
+func runUpgrade(cmd *cobra.Command, env UpgradeEnv) error {
+	ctx := cmd.Context()
+	out := cmd.OutOrStdout()
+
+	exe, err := env.Executable()
+	if err != nil {
+		return err
+	}
+	dir, err := installShDir(exe)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "Detected mf %s (install.sh install) at %s\n", env.Version, exe)
+
+	tag, err := latestReleaseTag(ctx, env.ReleasesAPIURL)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "Latest release is %s\n", tag)
+	if sameVersion(env.Version, tag) {
+		fmt.Fprintf(out, "mf is up to date (%s)\n", tag)
+		return nil
+	}
+
+	script, err := httpGetSmall(ctx, env.ScriptURL)
+	if err != nil {
+		return fmt.Errorf("download install.sh: %w", err)
+	}
+	if err := runInstallScript(ctx, cmd, script, tag, dir); err != nil {
+		return err
+	}
+
+	installed := filepath.Join(dir, "mf")
+	if err := verifyInstalledVersion(ctx, installed, tag); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "mf upgrade complete: %s installed to %s\n", tag, installed)
+	fmt.Fprintln(out, "Run `mf plugin upgrade` to update plugins.")
+	return nil
+}
+
+// installShDir returns the directory of exe when it is an install.sh
+// install: mf inside ~/.local/bin.
+func installShDir(exe string) (string, error) {
+	dir := filepath.Dir(exe)
+	if filepath.Base(exe) == "mf" {
+		if home, err := os.UserHomeDir(); err == nil && samePath(dir, filepath.Join(home, ".local", "bin")) {
+			return dir, nil
+		}
+	}
+	return "", fmt.Errorf("unsupported installation at %s; reinstall with install.sh", exe)
+}
+
+// samePath compares two directories with symlinks resolved where possible.
+func samePath(a, b string) bool {
+	resolve := func(p string) string {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return r
+		}
+		return filepath.Clean(p)
+	}
+	return resolve(a) == resolve(b)
+}
+
+func latestReleaseTag(ctx context.Context, apiURL string) (string, error) {
+	rawURL := strings.TrimSuffix(apiURL, "/") + "/repos/" + mfRepo + "/releases/latest"
+	resp, err := httpGet(ctx, rawURL)
+	if err != nil {
+		return "", fmt.Errorf("could not resolve the latest release: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("could not resolve the latest release (HTTP %d)", resp.StatusCode)
+	}
+	var release struct {
+		TagName string `json:"tag_name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxReleaseAPISize)).Decode(&release); err != nil {
+		return "", fmt.Errorf("read the latest release: %w", err)
+	}
+	if release.TagName == "" {
+		return "", errors.New("the GitHub API response named no release tag")
+	}
+	return release.TagName, nil
+}
+
+// sameVersion compares versions with or without a leading "v".
+func sameVersion(a, b string) bool {
+	return strings.TrimPrefix(a, "v") == strings.TrimPrefix(b, "v")
+}
+
+func runInstallScript(ctx context.Context, cmd *cobra.Command, script []byte, tag, dir string) error {
+	bash, err := findBash()
+	if err != nil {
+		return err
+	}
+	run := exec.CommandContext(ctx, bash, "-s", "--", "--version", tag, "--dir", dir) //nolint:gosec // args are the release tag and our own dir
+	run.Stdin = bytes.NewReader(script)
+	run.Stdout = cmd.OutOrStdout()
+	run.Stderr = cmd.ErrOrStderr()
+	if err := run.Run(); err != nil {
+		return fmt.Errorf("install.sh failed: %w", err)
+	}
+	return nil
+}
+
+func findBash() (string, error) {
+	if _, err := os.Stat(installScriptShell); err == nil {
+		return installScriptShell, nil
+	}
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		return "", errors.New("mf upgrade needs bash to run install.sh, and none was found")
+	}
+	return bash, nil
+}
+
+// verifyInstalledVersion runs `<bin> --version` and checks it reports tag.
+func verifyInstalledVersion(ctx context.Context, bin, tag string) error {
+	got, err := exec.CommandContext(ctx, bin, "--version").Output() //nolint:gosec // the binary install.sh just installed
+	if err != nil {
+		return fmt.Errorf("run %s --version: %w", bin, err)
+	}
+	// Cobra prints "mf version <version> (<commit>)".
+	fields := strings.Fields(string(got))
+	if len(fields) < 3 || fields[1] != "version" || !sameVersion(fields[2], tag) {
+		return fmt.Errorf("%s reports %q after the upgrade; expected %s", bin, strings.TrimSpace(string(got)), tag)
+	}
+	return nil
+}

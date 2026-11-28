@@ -13,7 +13,11 @@ import (
 // NewRootCmd builds the `mf` command tree. Plugins are not part of it: they
 // are resolved by MaybeRunPlugin before Cobra runs, and only listed in help.
 // reg is the Plugin registry the plugin commands work against.
-func NewRootCmd(reg *registry.Registry) *cobra.Command {
+func NewRootCmd(reg *registry.Registry, opts ...RootOption) *cobra.Command {
+	cfg := rootConfig{upgrade: DefaultUpgradeEnv()}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
 	root := &cobra.Command{
 		Use:           "mf",
 		Short:         "mf aggregates CLI plugins under a single command.",
@@ -23,8 +27,21 @@ func NewRootCmd(reg *registry.Registry) *cobra.Command {
 		RunE:          func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
 	root.AddCommand(newPluginGroupCmd(reg))
+	root.AddCommand(newUpgradeCmd(cfg.upgrade))
 	usePluginCommandsInRootHelp(root, reg)
 	return root
+}
+
+// RootOption configures NewRootCmd.
+type RootOption func(*rootConfig)
+
+type rootConfig struct {
+	upgrade UpgradeEnv
+}
+
+// WithUpgradeEnv replaces what `mf upgrade` talks to (tests).
+func WithUpgradeEnv(env UpgradeEnv) RootOption {
+	return func(c *rootConfig) { c.upgrade = env }
 }
 
 // Execute runs the root command and exits non-zero on error.
