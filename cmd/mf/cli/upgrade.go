@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -44,6 +45,9 @@ type UpgradeEnv struct {
 	Version string
 	// GOOS is the operating system mf runs on.
 	GOOS string
+	// IsTerminal reports whether stdin is a terminal a user can answer the
+	// confirmation prompt from.
+	IsTerminal func() bool
 }
 
 // DefaultUpgradeEnv is the production UpgradeEnv.
@@ -54,6 +58,7 @@ func DefaultUpgradeEnv() UpgradeEnv {
 		Executable:     resolvedExecutable,
 		Version:        versioninfo.Version,
 		GOOS:           runtime.GOOS,
+		IsTerminal:     stdinIsTerminal,
 	}
 }
 
@@ -87,17 +92,22 @@ It checks the latest release and, if it is newer, downloads install.sh over HTTP
 and runs it with the release tag and the directory of the running mf, then
 checks that the new binary reports that release.
 
+Before installing, it shows the equivalent shell command and asks
+"Upgrade mf <from> → <to>? [Y/n]". Press Enter or answer y or yes to
+upgrade; any other answer cancels. When stdin is not a terminal, pass --yes
+(-y) to upgrade without asking.
+
 Plugins are upgraded separately, with mf plugin upgrade.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runUpgrade(cmd, env)
+			return runUpgrade(cmd, env, yes)
 		},
 	}
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "upgrade without asking for confirmation")
 	return cmd
 }
 
-func runUpgrade(cmd *cobra.Command, env UpgradeEnv) error {
+func runUpgrade(cmd *cobra.Command, env UpgradeEnv, yes bool) error {
 	ctx := cmd.Context()
 	out := cmd.OutOrStdout()
 
@@ -122,6 +132,17 @@ func runUpgrade(cmd *cobra.Command, env UpgradeEnv) error {
 	if sameVersion(env.Version, tag) {
 		fmt.Fprintf(out, "mf is up to date (%s)\n", tag)
 		return nil
+	}
+
+	if !yes {
+		ok, err := confirmUpgrade(cmd, env, tag, dir)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			fmt.Fprintln(out, "Upgrade cancelled; nothing was installed.")
+			return nil
+		}
 	}
 
 	script, err := httpGetLimited(ctx, env.ScriptURL, maxInstallScript)
@@ -151,6 +172,31 @@ func detectedInstall(version string) string {
 }
 
 func isDevVersion(version string) bool { return version == devVersion }
+
+// confirmUpgrade shows the equivalent shell command and asks the user to
+// confirm. An empty answer, "y" or "yes" confirms.
+func confirmUpgrade(cmd *cobra.Command, env UpgradeEnv, tag, dir string) (bool, error) {
+	if env.IsTerminal == nil || !env.IsTerminal() {
+		return false, errors.New("stdin is not a terminal, so mf upgrade cannot ask for confirmation; re-run with --yes")
+	}
+	out := cmd.OutOrStdout()
+	fmt.Fprintf(out, "This runs: curl -fsSL %s | bash -s -- --version %s --dir %s\n", env.ScriptURL, tag, dir)
+	fmt.Fprintf(out, "Upgrade mf %s → %s? [Y/n] ", displayVersion(env.Version), tag)
+	answer, err := bufio.NewReader(cmd.InOrStdin()).ReadString('\n')
+	if errors.Is(err, io.EOF) && answer == "" {
+		// Ctrl-D, or stdin closed: no answer is not a yes.
+		fmt.Fprintln(out)
+		return false, nil
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false, fmt.Errorf("read the confirmation: %w", err)
+	}
+	switch strings.ToLower(strings.TrimSpace(answer)) {
+	case "", "y", "yes":
+		return true, nil
+	}
+	return false, nil
+}
 
 // installShDir returns the directory of exe when it is an install.sh
 // install: mf inside ~/.local/bin, or inside $MF_INSTALL_DIR when it is set
@@ -205,6 +251,12 @@ func latestReleaseTag(ctx context.Context, apiURL string) (string, error) {
 		return "", errors.New("the GitHub API response named no release tag")
 	}
 	return release.TagName, nil
+}
+
+// displayVersion renders a version in tag form ("v0.1.0"), whether or not it
+// has the leading "v" that `mf --version` leaves out.
+func displayVersion(version string) string {
+	return "v" + strings.TrimPrefix(version, "v")
 }
 
 // sameVersion compares versions with or without a leading "v".
