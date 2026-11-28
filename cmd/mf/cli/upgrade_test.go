@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -24,20 +25,26 @@ type upgradeHarness struct {
 	server     *httptest.Server
 	installDir string
 	exe        string
-	latestTag  string
-	// script is the install.sh body the server serves.
-	script     string
-	scriptHits atomic.Int32
+
 	// version is the running mf's version.
 	version string
 	// goos is the OS mf upgrade believes it runs on.
-	goos          string
-	scriptHandler http.HandlerFunc
-	// releaseStatus, when non-zero, is the status the Releases API answers.
-	releaseStatus int
+	goos string
 	// stdin is what the user types; terminal is whether stdin is a terminal.
 	stdin    string
 	terminal bool
+
+	latestTag string
+	// releaseStatus, when non-zero, is the status the Releases API answers.
+	releaseStatus int
+	// releaseBody, when non-empty, replaces the Releases API response body.
+	releaseBody string
+
+	// script is the install.sh body the server serves, unless scriptHandler
+	// is set; scriptHits counts install.sh requests.
+	script        string
+	scriptHandler http.HandlerFunc
+	scriptHits    atomic.Int32
 }
 
 // fakeInstallScript checks it was called with --version <tag> --dir <dir>,
@@ -93,6 +100,12 @@ func newUpgradeHarnessIn(t *testing.T, latestTag, installDir string) *upgradeHar
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if h.releaseBody != "" {
+			if _, err := io.WriteString(w, h.releaseBody); err != nil {
+				t.Error(err)
+			}
+			return
+		}
 		_, _ = fmt.Fprintf(w, `{"tag_name": %q}`, h.latestTag)
 	})
 	mux.HandleFunc("/install.sh", func(w http.ResponseWriter, r *http.Request) {
@@ -129,6 +142,18 @@ func (h *upgradeHarness) assertNoScript() {
 	}
 }
 
+// assertOldBinary fails the test if the installed mf was replaced.
+func (h *upgradeHarness) assertOldBinary() {
+	h.t.Helper()
+	data, err := os.ReadFile(h.exe)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "0.1.0 (old)") {
+		h.t.Errorf("installed mf changed to %q; want it untouched", data)
+	}
+}
+
 // run executes `mf <args>` through the root command and returns stdout and
 // stderr separately.
 func (h *upgradeHarness) run(args ...string) (stdout, stderr string, err error) {
@@ -152,7 +177,7 @@ func TestUpgradeWithYesRunsInstallScript(t *testing.T) {
 	}
 
 	want := []string{
-		"Detected mf 0.1.0 (install.sh install) at " + h.exe,
+		"Detected mf v0.1.0 (install.sh install) at " + h.exe,
 		"Latest release is v0.2.0",
 		"==> installed to " + h.exe,
 		"mf upgrade complete: v0.2.0 installed to " + h.exe,
@@ -184,6 +209,34 @@ func TestUpgradeUpToDateDownloadsNothing(t *testing.T) {
 	if strings.Contains(stdout, "upgrade complete") {
 		t.Errorf("stdout = %q; want no upgrade", stdout)
 	}
+}
+
+func TestUpgradeUpToDateWithoutTerminalNeedsNoYes(t *testing.T) {
+	h := newUpgradeHarness(t, "v0.1.0")
+
+	stdout, stderr, err := h.run("upgrade")
+	if err != nil {
+		t.Fatalf("mf upgrade: %v; want exit 0 without --yes when up to date\nstderr:\n%s", err, stderr)
+	}
+	if !strings.Contains(stdout, "mf is up to date (v0.1.0)") {
+		t.Errorf("stdout = %q; want it to say up to date", stdout)
+	}
+	if strings.Contains(stdout, "[Y/n]") {
+		t.Errorf("stdout = %q; want no prompt", stdout)
+	}
+	h.assertNoScript()
+}
+
+func TestUpgradeRefusesOversizedReleasesAPIResponse(t *testing.T) {
+	h := newUpgradeHarness(t, "v0.2.0")
+	h.releaseBody = `{"tag_name": "v0.2.0", "body": "` + strings.Repeat("x", 1<<20) + `"}`
+
+	stdout, _, err := h.run("upgrade", "--yes")
+	if err == nil || !strings.Contains(err.Error(), "larger than 1048576 bytes") {
+		t.Fatalf("mf upgrade --yes error = %v; want the oversized response refused\nstdout:\n%s", err, stdout)
+	}
+	h.assertNoScript()
+	h.assertOldBinary()
 }
 
 func TestUpgradeFailsWhenInstallScriptFails(t *testing.T) {
@@ -225,12 +278,21 @@ func TestUpgradeRefusesPlaintextRedirectForScript(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "refusing to download http://mf-upgrade.invalid/install.sh over plaintext HTTP") {
 		t.Fatalf("mf upgrade --yes error = %v; want the plaintext redirect refused\nstdout:\n%s", err, stdout)
 	}
-	data, readErr := os.ReadFile(h.exe)
-	if readErr != nil {
-		t.Fatal(readErr)
+	h.assertOldBinary()
+}
+
+func TestUpgradeRefusesNonHTTPSRedirectForScript(t *testing.T) {
+	h := newUpgradeHarness(t, "v0.2.0")
+	h.scriptHandler = func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "ftp://mf-upgrade.invalid/install.sh", http.StatusFound)
 	}
-	if !strings.Contains(string(data), "0.1.0 (old)") {
-		t.Errorf("installed mf changed to %q; want it untouched", data)
+
+	stdout, _, err := h.run("upgrade", "--yes")
+	if err == nil || !strings.Contains(err.Error(), "download install.sh") || !strings.Contains(err.Error(), "downloads must use https") {
+		t.Fatalf("mf upgrade --yes error = %v; want the non-HTTPS redirect refused\nstdout:\n%s", err, stdout)
+	}
+	if strings.Contains(err.Error(), "plugin") {
+		t.Errorf("error = %q; an mf upgrade download is not a plugin download", err)
 	}
 }
 
@@ -253,6 +315,11 @@ func TestUpgradeHelp(t *testing.T) {
 		if !strings.Contains(help, want) {
 			t.Errorf("mf upgrade --help lacks %q:\n%s", want, help)
 		}
+	}
+	// mf upgrade installs any latest release that differs from the running
+	// mf; it does not compare versions, so the help must not promise "newer".
+	if strings.Contains(help, "newer") {
+		t.Errorf("mf upgrade --help says newer, but the check is not a version comparison:\n%s", help)
 	}
 }
 
@@ -293,13 +360,7 @@ func TestUpgradeRefusesUnsupportedInstallation(t *testing.T) {
 		t.Fatalf("mf upgrade --yes error = %v; want %q\nstdout:\n%s", err, want, stdout)
 	}
 	h.assertNoScript()
-	data, readErr := os.ReadFile(h.exe)
-	if readErr != nil {
-		t.Fatal(readErr)
-	}
-	if !strings.Contains(string(data), "0.1.0 (old)") {
-		t.Errorf("mf changed to %q; want it untouched", data)
-	}
+	h.assertOldBinary()
 }
 
 func TestUpgradeIgnoresRelativeMFInstallDir(t *testing.T) {
@@ -336,7 +397,7 @@ func TestUpgradeReinstallsDevBuild(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mf upgrade --yes: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
 	}
-	if !strings.Contains(stdout, "Detected mf, an unknown version (dev build, install.sh install) at "+h.exe) {
+	if !strings.Contains(stdout, "Detected mf an unknown version (install.sh install) at "+h.exe) {
 		t.Errorf("stdout = %q; want the detected line to call dev an unknown version", stdout)
 	}
 	if !strings.Contains(stdout, "mf upgrade complete: v0.1.0 installed to "+h.exe) {
@@ -438,9 +499,7 @@ func TestUpgradePromptDeclinedInstallsNothing(t *testing.T) {
 			if !strings.Contains(stdout, "Upgrade cancelled") {
 				t.Errorf("stdout = %q; want a cancellation message", stdout)
 			}
-			if n := h.scriptHits.Load(); n != 0 {
-				t.Errorf("install.sh was requested %d times; want none", n)
-			}
+			h.assertNoScript()
 			h.assertOldBinary()
 		})
 	}
@@ -454,9 +513,7 @@ func TestUpgradeWithoutTerminalNeedsYes(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "re-run with --yes") {
 		t.Fatalf("mf upgrade error = %v; want it to say re-run with --yes\nstdout:\n%s", err, stdout)
 	}
-	if n := h.scriptHits.Load(); n != 0 {
-		t.Errorf("install.sh was requested %d times; want none", n)
-	}
+	h.assertNoScript()
 	h.assertOldBinary()
 }
 
@@ -478,32 +535,5 @@ func TestUpgradeYesFlagsSkipPrompt(t *testing.T) {
 				t.Errorf("stdout = %q; want the upgrade to run", stdout)
 			}
 		})
-	}
-}
-
-// assertOldBinary fails the test if the installed mf was replaced.
-func (h *upgradeHarness) assertOldBinary() {
-	h.t.Helper()
-	data, err := os.ReadFile(h.exe)
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	if !strings.Contains(string(data), "0.1.0 (old)") {
-		h.t.Errorf("installed mf changed to %q; want it untouched", data)
-	}
-}
-
-func TestUpgradeRefusesNonHTTPSRedirectForScript(t *testing.T) {
-	h := newUpgradeHarness(t, "v0.2.0")
-	h.scriptHandler = func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "ftp://mf-upgrade.invalid/install.sh", http.StatusFound)
-	}
-
-	stdout, _, err := h.run("upgrade", "--yes")
-	if err == nil || !strings.Contains(err.Error(), "download install.sh") || !strings.Contains(err.Error(), "downloads must use https") {
-		t.Fatalf("mf upgrade --yes error = %v; want the non-HTTPS redirect refused\nstdout:\n%s", err, stdout)
-	}
-	if strings.Contains(err.Error(), "plugin") {
-		t.Errorf("error = %q; an mf upgrade download is not a plugin download", err)
 	}
 }

@@ -88,9 +88,10 @@ as an unknown version and is always offered the latest release. Windows is
 not supported; download the release from
 https://github.com/mguilarducci/mf-cli/releases.
 
-It checks the latest release and, if it is newer, downloads install.sh over HTTPS
-and runs it with the release tag and the directory of the running mf, then
-checks that the new binary reports that release.
+It checks the latest release. When the running mf is already on it, mf
+upgrade prints "up to date" and stops. Otherwise it downloads install.sh over
+HTTPS and runs it with the release tag and the directory of the running mf,
+then checks that the new binary reports that release.
 
 Before installing, it shows the equivalent shell command and asks
 "Upgrade mf <from> → <to>? [Y/n]". Press Enter or answer y or yes to
@@ -122,7 +123,7 @@ func runUpgrade(cmd *cobra.Command, env UpgradeEnv, yes bool) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "Detected %s at %s\n", detectedInstall(env.Version), exe)
+	fmt.Fprintf(out, "Detected mf %s (install.sh install) at %s\n", displayVersion(env.Version), exe)
 
 	tag, err := latestReleaseTag(ctx, env.ReleasesAPIURL)
 	if err != nil {
@@ -160,15 +161,6 @@ func runUpgrade(cmd *cobra.Command, env UpgradeEnv, yes bool) error {
 	fmt.Fprintf(out, "mf upgrade complete: %s installed to %s\n", tag, installed)
 	fmt.Fprintln(out, "Run `mf plugin upgrade` to update plugins.")
 	return nil
-}
-
-// detectedInstall describes the running mf for the "Detected" line; a dev
-// build has an unknown version.
-func detectedInstall(version string) string {
-	if isDevVersion(version) {
-		return "mf, an unknown version (dev build, install.sh install)"
-	}
-	return "mf " + version + " (install.sh install)"
 }
 
 func isDevVersion(version string) bool { return version == devVersion }
@@ -244,7 +236,14 @@ func latestReleaseTag(ctx context.Context, apiURL string) (string, error) {
 	var release struct {
 		TagName string `json:"tag_name"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxReleaseAPISize)).Decode(&release); err != nil {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxReleaseAPISize+1))
+	if err != nil {
+		return "", fmt.Errorf("read the latest release: %w", err)
+	}
+	if len(body) > maxReleaseAPISize {
+		return "", fmt.Errorf("the GitHub API response for the latest release is larger than %d bytes", maxReleaseAPISize)
+	}
+	if err := json.Unmarshal(body, &release); err != nil {
 		return "", fmt.Errorf("read the latest release: %w", err)
 	}
 	if release.TagName == "" {
