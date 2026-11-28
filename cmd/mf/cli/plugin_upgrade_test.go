@@ -42,8 +42,9 @@ type releases struct {
 }
 
 type servedRelease struct {
-	archive []byte
-	digest  string
+	archive     []byte
+	digest      string
+	noChecksums bool // publish no checksums file: the release is unverified
 }
 
 const helloAsset = "mf-hello_" + runtime.GOOS + "_" + runtime.GOARCH + ".tar.gz"
@@ -62,6 +63,10 @@ func newReleases(t *testing.T) *releases {
 		}
 		switch filepath.Base(r.URL.Path) {
 		case checksumsFileName:
+			if rel.noChecksums {
+				http.NotFound(w, r)
+				return
+			}
 			fmt.Fprintf(w, "%s  %s\n", rel.digest, helloAsset)
 		case helloAsset:
 			rs.downloads.Add(1)
@@ -120,6 +125,19 @@ func newUpgradeFixture(t *testing.T) *upgradeFixture {
 func (f *upgradeFixture) release(t *testing.T, tag, output string, corrupt bool) {
 	t.Helper()
 	f.rel.publish(tag, output, corrupt)
+	git(t, f.repoDir, "tag", tag)
+}
+
+// releaseUnverified tags the repository and publishes a matching release
+// with no checksums file.
+func (f *upgradeFixture) releaseUnverified(t *testing.T, tag, output string) {
+	t.Helper()
+	f.rel.publish(tag, output, false)
+	f.rel.mu.Lock()
+	rel := f.rel.byTag[tag]
+	rel.noChecksums = true
+	f.rel.byTag[tag] = rel
+	f.rel.mu.Unlock()
 	git(t, f.repoDir, "tag", tag)
 }
 
@@ -270,9 +288,93 @@ func TestPluginUpgradeHelp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"installed from a repository", "local path", "PATH"} {
+	for _, want := range []string{"installed from a repository", "local path", "PATH", "--pin", "--allow-unverified"} {
 		if !strings.Contains(help, want) {
 			t.Errorf("mf plugin upgrade --help lacks %q:\n%s", want, help)
 		}
+	}
+}
+
+func TestPluginUpgradeNamedPinnedIsSkipped(t *testing.T) {
+	f := newUpgradeFixture(t)
+	f.release(t, "v0.1.0", "one", false)
+	if out, errOut, err := runMFSplit(t, f.reg, "plugin", "install", f.repoURL, "--yes", "--pin", "v0.1.0"); err != nil {
+		t.Fatalf("install --pin: %v\nstdout: %s\nstderr: %s", err, out, errOut)
+	}
+	f.release(t, "v0.2.0", "two", false)
+	before := f.rel.downloads.Load()
+
+	out, errOut, err := runMFSplit(t, f.reg, "plugin", "upgrade", "hello")
+	if err != nil {
+		t.Fatalf("upgrade: %v\nstdout: %s\nstderr: %s", err, out, errOut)
+	}
+	if !strings.Contains(out, "hello pinned at v0.1.0, skipped") {
+		t.Errorf("stdout = %q; want pinned at v0.1.0, skipped", out)
+	}
+	if !strings.Contains(out, "mf plugin install hello --force") {
+		t.Errorf("stdout = %q; want how to unpin", out)
+	}
+	if got := f.rel.downloads.Load() - before; got != 0 {
+		t.Errorf("release server served %d asset request(s); want none", got)
+	}
+	if got := f.listedTag(t); got != "v0.1.0" {
+		t.Errorf("plugin list VERSION = %q; want v0.1.0", got)
+	}
+}
+
+func TestPluginUpgradeNamedLocalPathErrors(t *testing.T) {
+	t.Parallel()
+	reg := registry.New(registry.Env{PluginDir: t.TempDir(), GOOS: runtime.GOOS})
+	src := writeExecutable(t, filepath.Join(t.TempDir(), "mf-hello"))
+	if out, _, err := runMFSplit(t, reg, "plugin", "install", src); err != nil {
+		t.Fatalf("install: %v (%s)", err, out)
+	}
+
+	_, _, err := runMFSplit(t, reg, "plugin", "upgrade", "hello")
+	if err == nil || !strings.Contains(err.Error(), "installed from a local path; rebuild it instead") {
+		t.Errorf("upgrade err = %v; want local path, rebuild it", err)
+	}
+}
+
+func TestPluginUpgradeUnverifiedReleaseNeedsAllowUnverified(t *testing.T) {
+	f := newUpgradeFixture(t)
+	f.release(t, "v0.1.0", "one", false)
+	f.install(t)
+	f.releaseUnverified(t, "v0.2.0", "two")
+
+	_, _, err := runMFSplit(t, f.reg, "plugin", "upgrade", "hello")
+	if err == nil || !strings.Contains(err.Error(), "--allow-unverified") {
+		t.Fatalf("upgrade err = %v; want refusal naming --allow-unverified", err)
+	}
+	if got := f.listedTag(t); got != "v0.1.0" {
+		t.Errorf("plugin list VERSION = %q; want v0.1.0 kept", got)
+	}
+
+	out, errOut, err := runMFSplit(t, f.reg, "plugin", "upgrade", "hello", "--allow-unverified")
+	if err != nil {
+		t.Fatalf("upgrade --allow-unverified: %v\nstdout: %s\nstderr: %s", err, out, errOut)
+	}
+	if !strings.Contains(out, "hello v0.1.0 → v0.2.0") {
+		t.Errorf("stdout = %q; want the result line naming the old and new tag", out)
+	}
+	if got := f.listedTag(t); got != "v0.2.0" {
+		t.Errorf("plugin list VERSION = %q; want v0.2.0", got)
+	}
+}
+
+func TestPluginUpgradeUnverifiedInstallDoesNotCarryPermission(t *testing.T) {
+	f := newUpgradeFixture(t)
+	f.releaseUnverified(t, "v0.1.0", "one")
+	if out, errOut, err := runMFSplit(t, f.reg, "plugin", "install", f.repoURL, "--yes", "--allow-unverified"); err != nil {
+		t.Fatalf("install --allow-unverified: %v\nstdout: %s\nstderr: %s", err, out, errOut)
+	}
+	f.releaseUnverified(t, "v0.2.0", "two")
+
+	_, _, err := runMFSplit(t, f.reg, "plugin", "upgrade", "hello")
+	if err == nil || !strings.Contains(err.Error(), "--allow-unverified") {
+		t.Fatalf("upgrade err = %v; want refusal naming --allow-unverified", err)
+	}
+	if got := f.listedTag(t); got != "v0.1.0" {
+		t.Errorf("plugin list VERSION = %q; want v0.1.0 kept", got)
 	}
 }
