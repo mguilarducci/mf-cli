@@ -32,9 +32,11 @@ func runMFSplit(t *testing.T, reg *registry.Registry, args ...string) (stdout, s
 }
 
 // releases serves one release per tag, each with its own checksums.txt and
-// this platform's archive of the hello plugin.
+// this platform's archive of one plugin.
 type releases struct {
 	t         *testing.T
+	name      string
+	asset     string
 	srv       *httptest.Server
 	downloads atomic.Int32 // asset requests served, any tag
 	mu        sync.Mutex
@@ -46,11 +48,10 @@ type servedRelease struct {
 	digest  string
 }
 
-const helloAsset = "mf-hello_" + runtime.GOOS + "_" + runtime.GOARCH + ".tar.gz"
-
-func newReleases(t *testing.T) *releases {
+func newReleases(t *testing.T, name string) *releases {
 	t.Helper()
-	rs := &releases{t: t, byTag: map[string]servedRelease{}}
+	asset := "mf-" + name + "_" + runtime.GOOS + "_" + runtime.GOARCH + ".tar.gz"
+	rs := &releases{t: t, name: name, asset: asset, byTag: map[string]servedRelease{}}
 	rs.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tag := filepath.Base(filepath.Dir(r.URL.Path))
 		rs.mu.Lock()
@@ -62,8 +63,8 @@ func newReleases(t *testing.T) *releases {
 		}
 		switch filepath.Base(r.URL.Path) {
 		case checksumsFileName:
-			fmt.Fprintf(w, "%s  %s\n", rel.digest, helloAsset)
-		case helloAsset:
+			fmt.Fprintf(w, "%s  %s\n", rel.digest, asset)
+		case asset:
 			rs.downloads.Add(1)
 			if _, err := w.Write(rel.archive); err != nil {
 				t.Errorf("serve asset: %v", err)
@@ -76,12 +77,12 @@ func newReleases(t *testing.T) *releases {
 	return rs
 }
 
-// publish serves a release of hello at tag whose binary prints output.
+// publish serves a release of the plugin at tag whose binary prints output.
 // corrupt publishes a checksum that does not match the archive.
 func (rs *releases) publish(tag, output string, corrupt bool) {
 	rs.t.Helper()
 	body := []byte("#!/bin/sh\necho " + output + "\n")
-	archive := tarGz(rs.t, registry.New(registry.Env{GOOS: runtime.GOOS}).ExecutableName("hello"), body)
+	archive := tarGz(rs.t, registry.New(registry.Env{GOOS: runtime.GOOS}).ExecutableName(rs.name), body)
 	sum := sha256.Sum256(archive)
 	digest := hex.EncodeToString(sum[:])
 	if corrupt {
@@ -92,24 +93,35 @@ func (rs *releases) publish(tag, output string, corrupt bool) {
 	rs.mu.Unlock()
 }
 
-// upgradeFixture is a hello plugin repository outside the default owner,
-// with its release server, and a registry rooted at a temp dir.
+// upgradeFixture is a plugin repository outside the default owner, with
+// its release server, and the registry it installs into.
 type upgradeFixture struct {
+	name    string
 	reg     *registry.Registry
 	repoDir string
 	repoURL string
 	rel     *releases
 }
 
+// newUpgradeFixture is a hello plugin repository with a registry rooted at
+// a temp dir.
 func newUpgradeFixture(t *testing.T) *upgradeFixture {
 	t.Helper()
+	return newPluginFixture(t, registry.New(registry.Env{PluginDir: t.TempDir(), GOOS: runtime.GOOS}), "hello")
+}
+
+// newPluginFixture is a repository for the plugin name, installing into reg,
+// so several fixtures can share one registry.
+func newPluginFixture(t *testing.T, reg *registry.Registry, name string) *upgradeFixture {
+	t.Helper()
 	t.Setenv("MF_PLUGIN_ALLOW_FILE_REMOTES", "1")
-	rel := newReleases(t)
+	rel := newReleases(t, name)
 	repoURL := gitRepo(t, map[string]string{
-		pluginMetadataFileName: "name: hello\ndescription: Says hello\ndownload_url: " + rel.srv.URL + "/{tag}/{asset}\n",
+		pluginMetadataFileName: "name: " + name + "\ndescription: Says " + name + "\ndownload_url: " + rel.srv.URL + "/{tag}/{asset}\n",
 	})
 	return &upgradeFixture{
-		reg:     registry.New(registry.Env{PluginDir: t.TempDir(), GOOS: runtime.GOOS}),
+		name:    name,
+		reg:     reg,
 		repoDir: filepath.FromSlash(strings.TrimPrefix(repoURL, "file://")),
 		repoURL: repoURL,
 		rel:     rel,
@@ -123,7 +135,7 @@ func (f *upgradeFixture) release(t *testing.T, tag, output string, corrupt bool)
 	git(t, f.repoDir, "tag", tag)
 }
 
-// install installs hello through `mf plugin install --yes`.
+// install installs the plugin through `mf plugin install --yes`.
 func (f *upgradeFixture) install(t *testing.T) {
 	t.Helper()
 	if out, errOut, err := runMFSplit(t, f.reg, "plugin", "install", f.repoURL, "--yes"); err != nil {
@@ -131,32 +143,38 @@ func (f *upgradeFixture) install(t *testing.T) {
 	}
 }
 
-// listedTag is the VERSION `mf plugin list` reports for hello.
+// listedTag is the VERSION `mf plugin list` reports for the plugin.
 func (f *upgradeFixture) listedTag(t *testing.T) string {
 	t.Helper()
-	out, _, err := runMFSplit(t, f.reg, "plugin", "list")
+	return listedTag(t, f.reg, f.name)
+}
+
+// listedTag is the VERSION `mf plugin list` reports for name.
+func listedTag(t *testing.T, reg *registry.Registry, name string) string {
+	t.Helper()
+	out, _, err := runMFSplit(t, reg, "plugin", "list")
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
 	for line := range strings.SplitSeq(out, "\n") {
-		if fields := strings.Fields(line); len(fields) >= 2 && fields[0] == "hello" {
+		if fields := strings.Fields(line); len(fields) >= 2 && fields[0] == name {
 			return fields[1]
 		}
 	}
-	t.Fatalf("plugin list has no hello:\n%s", out)
+	t.Fatalf("plugin list has no %s:\n%s", name, out)
 	return ""
 }
 
-// runHello runs the installed hello plugin and returns its output.
-func (f *upgradeFixture) runHello(t *testing.T) string {
+// runPlugin runs the installed plugin and returns its output.
+func (f *upgradeFixture) runPlugin(t *testing.T) string {
 	t.Helper()
-	p, ok := f.reg.Resolve("hello")
+	p, ok := f.reg.Resolve(f.name)
 	if !ok {
-		t.Fatal("hello is not installed")
+		t.Fatalf("%s is not installed", f.name)
 	}
 	out, err := exec.CommandContext(t.Context(), p.Path).Output()
 	if err != nil {
-		t.Fatalf("run hello: %v", err)
+		t.Fatalf("run %s: %v", f.name, err)
 	}
 	return strings.TrimSpace(string(out))
 }
@@ -189,7 +207,7 @@ func TestPluginUpgradeMovesToLatestTag(t *testing.T) {
 		t.Errorf("plugin list VERSION = %q; want v0.2.0", got)
 	}
 	if runtime.GOOS != windowsGOOS {
-		if got := f.runHello(t); got != "two" {
+		if got := f.runPlugin(t); got != "two" {
 			t.Errorf("upgraded hello prints %q; want two", got)
 		}
 	}
@@ -241,7 +259,7 @@ func TestPluginUpgradeChecksumMismatchKeepsPreviousVersion(t *testing.T) {
 		t.Errorf("plugin list VERSION = %q; want v0.1.0 kept", got)
 	}
 	if runtime.GOOS != windowsGOOS {
-		if got := f.runHello(t); got != "one" {
+		if got := f.runPlugin(t); got != "one" {
 			t.Errorf("kept hello prints %q; want one", got)
 		}
 	}
@@ -274,5 +292,40 @@ func TestPluginUpgradeHelp(t *testing.T) {
 		if !strings.Contains(help, want) {
 			t.Errorf("mf plugin upgrade --help lacks %q:\n%s", want, help)
 		}
+	}
+}
+
+func TestPluginUpgradeBareUpgradesEveryRepositoryPlugin(t *testing.T) {
+	reg := registry.New(registry.Env{PluginDir: t.TempDir(), GOOS: runtime.GOOS})
+	alpha, beta := newPluginFixture(t, reg, "alpha"), newPluginFixture(t, reg, "beta")
+	for _, f := range []*upgradeFixture{alpha, beta} {
+		f.release(t, "v0.1.0", "one", false)
+		f.install(t)
+		f.release(t, "v0.2.0", "two", false)
+	}
+	local := writeExecutable(t, filepath.Join(t.TempDir(), "mf-devlocal"))
+	if out, err := runMF(t, reg, "plugin", "install", local); err != nil {
+		t.Fatalf("install local: %v (%s)", err, out)
+	}
+
+	out, errOut, err := runMFSplit(t, reg, "plugin", "upgrade")
+	if err != nil {
+		t.Fatalf("upgrade: %v\nstdout: %s\nstderr: %s", err, out, errOut)
+	}
+	for _, want := range []string{"alpha v0.1.0 → v0.2.0", "beta v0.1.0 → v0.2.0", "2 upgraded"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("stdout = %q; want %q", out, want)
+		}
+	}
+	for _, f := range []*upgradeFixture{alpha, beta} {
+		if got := f.listedTag(t); got != "v0.2.0" {
+			t.Errorf("%s VERSION = %q; want v0.2.0", f.name, got)
+		}
+	}
+	if strings.Contains(out+errOut, "devlocal") {
+		t.Errorf("output mentions the local-path plugin devlocal:\nstdout: %s\nstderr: %s", out, errOut)
+	}
+	if p, ok := reg.Resolve("devlocal"); !ok || p.Manifest != nil {
+		t.Errorf("local-path plugin devlocal = %+v, %v; want it left installed from its path", p, ok)
 	}
 }
