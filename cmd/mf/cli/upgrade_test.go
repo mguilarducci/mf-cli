@@ -55,11 +55,6 @@ echo "==> installed to $4/mf"
 
 func newUpgradeHarness(t *testing.T, latestTag string) *upgradeHarness {
 	t.Helper()
-	if runtime.GOOS == windowsGOOS {
-		// mf upgrade runs install.sh with bash and supports ~/.local/bin
-		// installs only; install.sh does not run on Windows.
-		t.Skip("mf upgrade end-to-end tests need a Unix install.sh environment")
-	}
 	home := t.TempDir()
 	if resolved, err := filepath.EvalSymlinks(home); err == nil {
 		home = resolved
@@ -73,6 +68,11 @@ func newUpgradeHarness(t *testing.T, latestTag string) *upgradeHarness {
 // HOME must already be set.
 func newUpgradeHarnessIn(t *testing.T, latestTag, installDir string) *upgradeHarness {
 	t.Helper()
+	if runtime.GOOS == windowsGOOS {
+		// mf upgrade runs install.sh with bash and supports ~/.local/bin
+		// installs only; install.sh does not run on Windows.
+		t.Skip("mf upgrade end-to-end tests need a Unix install.sh environment")
+	}
 	h := &upgradeHarness{t: t, latestTag: latestTag, version: "0.1.0", goos: "linux", installDir: installDir}
 	h.exe = filepath.Join(h.installDir, "mf")
 	if err := os.MkdirAll(h.installDir, 0o750); err != nil {
@@ -114,6 +114,14 @@ func (h *upgradeHarness) env() UpgradeEnv {
 		Executable:     func() (string, error) { return h.exe, nil },
 		Version:        h.version,
 		GOOS:           h.goos,
+	}
+}
+
+// assertNoScript fails the test if install.sh was downloaded.
+func (h *upgradeHarness) assertNoScript() {
+	h.t.Helper()
+	if n := h.scriptHits.Load(); n != 0 {
+		h.t.Errorf("install.sh was requested %d times; want none", n)
 	}
 }
 
@@ -167,9 +175,7 @@ func TestUpgradeUpToDateDownloadsNothing(t *testing.T) {
 	if !strings.Contains(stdout, "up to date") {
 		t.Errorf("stdout = %q; want it to say up to date", stdout)
 	}
-	if n := h.scriptHits.Load(); n != 0 {
-		t.Errorf("install.sh was requested %d times; want none", n)
-	}
+	h.assertNoScript()
 	if strings.Contains(stdout, "upgrade complete") {
 		t.Errorf("stdout = %q; want no upgrade", stdout)
 	}
@@ -281,9 +287,7 @@ func TestUpgradeRefusesUnsupportedInstallation(t *testing.T) {
 	if err == nil || err.Error() != want {
 		t.Fatalf("mf upgrade --yes error = %v; want %q\nstdout:\n%s", err, want, stdout)
 	}
-	if n := h.scriptHits.Load(); n != 0 {
-		t.Errorf("install.sh was requested %d times; want none", n)
-	}
+	h.assertNoScript()
 	data, readErr := os.ReadFile(h.exe)
 	if readErr != nil {
 		t.Fatal(readErr)
@@ -291,6 +295,21 @@ func TestUpgradeRefusesUnsupportedInstallation(t *testing.T) {
 	if !strings.Contains(string(data), "0.1.0 (old)") {
 		t.Errorf("mf changed to %q; want it untouched", data)
 	}
+}
+
+func TestUpgradeIgnoresRelativeMFInstallDir(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	parent := t.TempDir()
+	h := newUpgradeHarnessIn(t, "v0.2.0", filepath.Join(parent, "custom-bin"))
+	t.Chdir(parent)
+	t.Setenv("MF_INSTALL_DIR", "custom-bin")
+
+	stdout, _, err := h.run("upgrade", "--yes")
+	want := "unsupported installation at " + h.exe + "; reinstall with install.sh"
+	if err == nil || err.Error() != want {
+		t.Fatalf("mf upgrade --yes error = %v; want %q\nstdout:\n%s", err, want, stdout)
+	}
+	h.assertNoScript()
 }
 
 func TestUpgradeRefusesWindows(t *testing.T) {
@@ -301,9 +320,7 @@ func TestUpgradeRefusesWindows(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "https://github.com/mguilarducci/mf-cli/releases") {
 		t.Fatalf("mf upgrade --yes error = %v; want a refusal naming the releases page\nstdout:\n%s", err, stdout)
 	}
-	if n := h.scriptHits.Load(); n != 0 {
-		t.Errorf("install.sh was requested %d times; want none", n)
-	}
+	h.assertNoScript()
 }
 
 func TestUpgradeReinstallsDevBuild(t *testing.T) {
@@ -314,7 +331,7 @@ func TestUpgradeReinstallsDevBuild(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mf upgrade --yes: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
 	}
-	if !strings.Contains(stdout, "Detected mf dev (an unknown version) (install.sh install) at "+h.exe) {
+	if !strings.Contains(stdout, "Detected mf, an unknown version (dev build, install.sh install) at "+h.exe) {
 		t.Errorf("stdout = %q; want the detected line to call dev an unknown version", stdout)
 	}
 	if !strings.Contains(stdout, "mf upgrade complete: v0.1.0 installed to "+h.exe) {
@@ -323,7 +340,7 @@ func TestUpgradeReinstallsDevBuild(t *testing.T) {
 }
 
 func TestUpgradeReportsReleasesAPIFailures(t *testing.T) {
-	const rateLimit = "GitHub's API rate limit is exhausted (HTTP %d). Wait and re-run, or pass --version vX.Y.Z"
+	const rateLimit = "GitHub's API rate limit is exhausted (HTTP %d). Wait and re-run, or install a specific version with install.sh --version vX.Y.Z."
 	for _, tc := range []struct {
 		status int
 		want   string
@@ -340,9 +357,7 @@ func TestUpgradeReportsReleasesAPIFailures(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("mf upgrade --yes error = %v; want it to contain %q", err, tc.want)
 			}
-			if n := h.scriptHits.Load(); n != 0 {
-				t.Errorf("install.sh was requested %d times; want none", n)
-			}
+			h.assertNoScript()
 		})
 	}
 }
