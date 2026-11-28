@@ -246,3 +246,33 @@ func TestPluginUpgradeChecksumMismatchKeepsPreviousVersion(t *testing.T) {
 		}
 	}
 }
+
+func TestPluginUpgradeHelp(t *testing.T) {
+	t.Parallel()
+	reg := registry.New(registry.Env{PluginDir: t.TempDir(), GOOS: runtime.GOOS})
+
+	group, _, err := runMFSplit(t, reg, "plugin", "--help")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(group, "upgrade") {
+		t.Errorf("mf plugin --help does not list upgrade:\n%s", group)
+	}
+	root, _, err := runMFSplit(t, reg, "--help")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(root, "Manage mf plugins (install, list, upgrade, remove)") {
+		t.Errorf("mf --help plugin short description:\n%s", root)
+	}
+
+	help, _, err := runMFSplit(t, reg, "plugin", "upgrade", "--help")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"installed from a repository", "local path", "PATH"} {
+		if !strings.Contains(help, want) {
+			t.Errorf("mf plugin upgrade --help lacks %q:\n%s", want, help)
+		}
+	}
+}
