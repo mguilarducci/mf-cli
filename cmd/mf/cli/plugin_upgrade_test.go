@@ -1,97 +1,14 @@
 package cli
 
 import (
-	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 
 	"github.com/mguilarducci/mf-cli/cmd/mf/internal/registry"
 )
-
-// runMFSplit runs the mf command tree against reg and returns stdout and
-// stderr separately.
-func runMFSplit(t *testing.T, reg *registry.Registry, args ...string) (stdout, stderr string, err error) {
-	t.Helper()
-	root := NewRootCmd(reg)
-	var out, errOut bytes.Buffer
-	root.SetOut(&out)
-	root.SetErr(&errOut)
-	root.SetArgs(args)
-	err = root.Execute()
-	return out.String(), errOut.String(), err
-}
-
-// releases serves one release per tag, each with its own checksums.txt and
-// this platform's archive of one plugin.
-type releases struct {
-	t         *testing.T
-	name      string
-	asset     string
-	srv       *httptest.Server
-	downloads atomic.Int32 // asset requests served, any tag
-	mu        sync.Mutex
-	byTag     map[string]servedRelease
-}
-
-type servedRelease struct {
-	archive []byte
-	digest  string
-}
-
-func newReleases(t *testing.T, name string) *releases {
-	t.Helper()
-	asset := "mf-" + name + "_" + runtime.GOOS + "_" + runtime.GOARCH + ".tar.gz"
-	rs := &releases{t: t, name: name, asset: asset, byTag: map[string]servedRelease{}}
-	rs.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		tag := filepath.Base(filepath.Dir(r.URL.Path))
-		rs.mu.Lock()
-		rel, ok := rs.byTag[tag]
-		rs.mu.Unlock()
-		if !ok {
-			http.NotFound(w, r)
-			return
-		}
-		switch filepath.Base(r.URL.Path) {
-		case checksumsFileName:
-			fmt.Fprintf(w, "%s  %s\n", rel.digest, asset)
-		case asset:
-			rs.downloads.Add(1)
-			if _, err := w.Write(rel.archive); err != nil {
-				t.Errorf("serve asset: %v", err)
-			}
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	t.Cleanup(rs.srv.Close)
-	return rs
-}
-
-// publish serves a release of the plugin at tag whose binary prints output.
-// corrupt publishes a checksum that does not match the archive.
-func (rs *releases) publish(tag, output string, corrupt bool) {
-	rs.t.Helper()
-	body := []byte("#!/bin/sh\necho " + output + "\n")
-	archive := tarGz(rs.t, registry.New(registry.Env{GOOS: runtime.GOOS}).ExecutableName(rs.name), body)
-	sum := sha256.Sum256(archive)
-	digest := hex.EncodeToString(sum[:])
-	if corrupt {
-		digest = strings.Repeat("0", 64)
-	}
-	rs.mu.Lock()
-	rs.byTag[tag] = servedRelease{archive: archive, digest: digest}
-	rs.mu.Unlock()
-}
 
 // upgradeFixture is a plugin repository outside the default owner, with
 // its release server, and the registry it installs into.
@@ -100,7 +17,7 @@ type upgradeFixture struct {
 	reg     *registry.Registry
 	repoDir string
 	repoURL string
-	rel     *releases
+	rel     *release
 }
 
 // newUpgradeFixture is a hello plugin repository with a registry rooted at
@@ -115,10 +32,8 @@ func newUpgradeFixture(t *testing.T) *upgradeFixture {
 func newPluginFixture(t *testing.T, reg *registry.Registry, name string) *upgradeFixture {
 	t.Helper()
 	t.Setenv("MF_PLUGIN_ALLOW_FILE_REMOTES", "1")
-	rel := newReleases(t, name)
-	repoURL := gitRepo(t, map[string]string{
-		pluginMetadataFileName: "name: " + name + "\ndescription: Says " + name + "\ndownload_url: " + rel.srv.URL + "/{tag}/{asset}\n",
-	})
+	rel := newRelease(t, name)
+	repoURL := gitRepo(t, map[string]string{pluginMetadataFileName: rel.metadata()})
 	return &upgradeFixture{
 		name:    name,
 		reg:     reg,
@@ -131,7 +46,7 @@ func newPluginFixture(t *testing.T, reg *registry.Registry, name string) *upgrad
 // release tags the repository and publishes a matching release.
 func (f *upgradeFixture) release(t *testing.T, tag, output string, corrupt bool) {
 	t.Helper()
-	f.rel.publish(tag, output, corrupt)
+	f.rel.publish(tag, []byte("#!/bin/sh\necho "+output+"\n"), corrupt)
 	git(t, f.repoDir, "tag", tag)
 }
 
@@ -146,22 +61,16 @@ func (f *upgradeFixture) install(t *testing.T) {
 // listedTag is the VERSION `mf plugin list` reports for the plugin.
 func (f *upgradeFixture) listedTag(t *testing.T) string {
 	t.Helper()
-	return listedTag(t, f.reg, f.name)
-}
-
-// listedTag is the VERSION `mf plugin list` reports for name.
-func listedTag(t *testing.T, reg *registry.Registry, name string) string {
-	t.Helper()
-	out, _, err := runMFSplit(t, reg, "plugin", "list")
+	out, _, err := runMFSplit(t, f.reg, "plugin", "list")
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
 	for line := range strings.SplitSeq(out, "\n") {
-		if fields := strings.Fields(line); len(fields) >= 2 && fields[0] == name {
+		if fields := strings.Fields(line); len(fields) >= 2 && fields[0] == f.name {
 			return fields[1]
 		}
 	}
-	t.Fatalf("plugin list has no %s:\n%s", name, out)
+	t.Fatalf("plugin list has no %s:\n%s", f.name, out)
 	return ""
 }
 
@@ -293,6 +202,53 @@ func TestPluginUpgradeHelp(t *testing.T) {
 			t.Errorf("mf plugin upgrade --help lacks %q:\n%s", want, help)
 		}
 	}
+}
+
+func TestPluginUpgradeNeverReinstallsOrDowngrades(t *testing.T) {
+	t.Run("newest tag has no asset for this platform", func(t *testing.T) {
+		f := newUpgradeFixture(t)
+		f.release(t, "v0.0.9", "old", false)
+		f.release(t, "v0.1.0", "one", false)
+		f.install(t)
+		git(t, f.repoDir, "tag", "v0.2.0") // tagged, but no release published yet
+		before := f.rel.downloads.Load()
+
+		out, _, err := runMFSplit(t, f.reg, "plugin", "upgrade", "hello")
+		if err == nil || !strings.Contains(err.Error(), "no matching release asset") {
+			t.Errorf("upgrade with no asset for v0.2.0 = %v (stdout %q); want no matching release asset", err, out)
+		}
+		if strings.Contains(out, "→") {
+			t.Errorf("stdout = %q; want no upgrade reported", out)
+		}
+		if got := f.rel.downloads.Load() - before; got != 0 {
+			t.Errorf("release server served %d asset request(s); want none", got)
+		}
+		if got := f.listedTag(t); got != "v0.1.0" {
+			t.Errorf("plugin list VERSION = %q; want v0.1.0 kept", got)
+		}
+	})
+	t.Run("installed tag is newer than every remote tag", func(t *testing.T) {
+		f := newUpgradeFixture(t)
+		f.release(t, "v0.1.0", "one", false)
+		f.release(t, "v0.2.0", "two", false)
+		f.install(t)
+		git(t, f.repoDir, "tag", "-d", "v0.2.0")
+		before := f.rel.downloads.Load()
+
+		out, errOut, err := runMFSplit(t, f.reg, "plugin", "upgrade", "hello")
+		if err != nil {
+			t.Fatalf("upgrade: %v\nstdout: %s\nstderr: %s", err, out, errOut)
+		}
+		if !strings.Contains(out, "hello v0.2.0 up to date") {
+			t.Errorf("stdout = %q; want up to date", out)
+		}
+		if got := f.rel.downloads.Load() - before; got != 0 {
+			t.Errorf("release server served %d asset request(s); want none", got)
+		}
+		if got := f.listedTag(t); got != "v0.2.0" {
+			t.Errorf("plugin list VERSION = %q; want v0.2.0 kept", got)
+		}
+	})
 }
 
 func TestPluginUpgradeBareUpgradesEveryRepositoryPlugin(t *testing.T) {

@@ -3,8 +3,10 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/mod/semver"
 
 	"github.com/mguilarducci/mf-cli/cmd/mf/internal/registry"
 )
@@ -113,15 +115,20 @@ func upgradePlugin(cmd *cobra.Command, reg *registry.Registry, name string, m *r
 	ctx, progress := cmd.Context(), cmd.ErrOrStderr()
 	tags, err := latestTags(ctx, m.RepoURL, progress)
 	if err != nil {
-		return upgradeFailed, fmt.Errorf("upgrade plugin %q: %w", name, err)
+		return upgradeFailed, fmt.Errorf("upgrade plugin: %q: %w", name, err)
 	}
-	if tags[0] == m.Tag {
+	// Only tags newer than the installed one: the install fallback to older
+	// tags must never reinstall the installed tag or downgrade.
+	tags = slices.DeleteFunc(tags, func(tag string) bool {
+		return semver.Compare(canonicalSemver(tag), canonicalSemver(m.Tag)) <= 0
+	})
+	if len(tags) == 0 {
 		fmt.Fprintf(cmd.OutOrStdout(), "%s %s up to date\n", name, m.Tag)
 		return upToDate, nil
 	}
 	next, err := installFirstTag(ctx, reg, m.RepoURL, name, tags, RemoteInstallOptions{Force: true, Progress: progress})
 	if err != nil {
-		return upgradeFailed, fmt.Errorf("upgrade plugin %q: %w", name, err)
+		return upgradeFailed, fmt.Errorf("upgrade plugin: %q: %w", name, err)
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "%s %s → %s\n", name, m.Tag, next.Tag)
 	return upgraded, nil
