@@ -329,3 +329,36 @@ func TestPluginUpgradeBareUpgradesEveryRepositoryPlugin(t *testing.T) {
 		t.Errorf("local-path plugin devlocal = %+v, %v; want it left installed from its path", p, ok)
 	}
 }
+
+// installedAtV1 installs each named plugin at v0.1.0 into one registry and
+// publishes a v0.2.0 release for it.
+func installedAtV1(t *testing.T, names ...string) (*registry.Registry, map[string]*upgradeFixture) {
+	t.Helper()
+	reg := registry.New(registry.Env{PluginDir: t.TempDir(), GOOS: runtime.GOOS})
+	fs := map[string]*upgradeFixture{}
+	for _, name := range names {
+		f := newPluginFixture(t, reg, name)
+		f.release(t, "v0.1.0", "one", false)
+		f.install(t)
+		f.release(t, "v0.2.0", "two", false)
+		fs[name] = f
+	}
+	return reg, fs
+}
+
+func TestPluginUpgradeNamedUpgradesOnlyThose(t *testing.T) {
+	reg, fs := installedAtV1(t, "alpha", "beta", "gamma")
+
+	out, errOut, err := runMFSplit(t, reg, "plugin", "upgrade", "alpha", "gamma")
+	if err != nil {
+		t.Fatalf("upgrade: %v\nstdout: %s\nstderr: %s", err, out, errOut)
+	}
+	for name, want := range map[string]string{"alpha": "v0.2.0", "beta": "v0.1.0", "gamma": "v0.2.0"} {
+		if got := fs[name].listedTag(t); got != want {
+			t.Errorf("%s VERSION = %q; want %s", name, got, want)
+		}
+	}
+	if strings.Contains(out+errOut, "beta") {
+		t.Errorf("output mentions beta, which was not named:\nstdout: %s\nstderr: %s", out, errOut)
+	}
+}
