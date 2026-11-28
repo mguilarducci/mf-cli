@@ -34,6 +34,12 @@ A plugin already on the latest tag reports `up to date` and downloads
 nothing. The new release is verified against its `checksums.txt` and swapped
 in atomically, so a failed upgrade leaves the previous version installed.
 There is no confirmation prompt: the repository is the one accepted at
-install. Plugins installed from a local path are not upgraded: a bare run
-skips them silently, and naming one is an error (rebuild it instead).
-Progress goes to stderr and results to stdout.
+install. A new release without checksums is refused unless you pass
+`--allow-unverified` on that run; an earlier unverified install does not
+carry the permission forward.
+
+Plugins installed with `--pin` are skipped and reported as pinned at their
+tag; run `mf plugin install <name> --force` to unpin. Plugins installed from
+a local path are not upgraded: a bare run skips them silently, and naming one
+is an error (rebuild it instead). Progress goes to stderr and results to
+stdout.

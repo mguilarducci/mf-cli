@@ -13,7 +13,8 @@ import (
 )
 
 func newPluginUpgradeCmd(reg *registry.Registry) *cobra.Command {
-	return &cobra.Command{
+	var allowUnverified bool
+	cmd := &cobra.Command{
 		Use:   "upgrade [name...]",
 		Short: "Upgrade Managed plugins to their latest release",
 		Long: `Upgrade Managed plugins installed from a repository to the newest stable
@@ -27,16 +28,23 @@ is non-zero if any plugin failed.
 Only Managed plugins installed with 'mf plugin install' from a repository
 are upgraded. Plugins installed from a local path have nothing to upgrade
 from: a bare run skips them silently, and naming one is an error (rebuild it
-instead). Plugins found only on PATH are not touched.
+instead). Plugins installed with --pin are skipped; run
+'mf plugin install <name> --force' to unpin. Plugins found only on PATH are
+not touched.
 
 The new release is verified against its checksums.txt and swapped in
 atomically, as install does; a failed upgrade leaves the previous version
-installed. There is no confirmation prompt: the repository is the one
-accepted at install.`,
+installed. A new release without checksums is refused unless
+--allow-unverified is passed on this run, even when the current version was
+installed unverified. There is no confirmation prompt: the repository is the
+one accepted at install.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return upgradePlugins(cmd, reg, args)
+			return upgradePlugins(cmd, reg, args, allowUnverified)
 		},
 	}
+	cmd.Flags().BoolVar(&allowUnverified, "allow-unverified", false,
+		"accept a new release that publishes no checksums file (this run only)")
+	return cmd
 }
 
 // upgradeClass is what upgrade does with a plugin, decided before any
@@ -45,6 +53,7 @@ type upgradeClass int
 
 const (
 	upgradeCandidate    upgradeClass = iota // installed from a repository: resolve its latest tag
+	upgradePinned                           // installed with --pin: skipped
 	upgradeLocalPath                        // installed from a local path and named: an error, rebuild it instead
 	upgradeNotInstalled                     // named but not a Managed plugin: an error
 	upgradeOmitted                          // not upgradable in a bare run: left out silently
@@ -60,6 +69,8 @@ func classifyUpgrade(p registry.Plugin, named bool) upgradeClass {
 		return upgradeNotInstalled
 	case p.Manifest == nil:
 		return upgradeLocalPath
+	case p.Manifest.Pinned:
+		return upgradePinned
 	default:
 		return upgradeCandidate
 	}
@@ -70,6 +81,7 @@ type upgradeTarget struct {
 	name   string
 	plugin registry.Plugin // zero when the named plugin is not found
 	class  upgradeClass
+	named  bool // the user named it, rather than a bare run
 }
 
 // upgradeTargets lists what an upgrade run processes, in order: every
@@ -79,7 +91,7 @@ func upgradeTargets(reg *registry.Registry, names []string) []upgradeTarget {
 	var targets []upgradeTarget
 	add := func(name string, p registry.Plugin, named bool) {
 		if class := classifyUpgrade(p, named); class != upgradeOmitted {
-			targets = append(targets, upgradeTarget{name: name, plugin: p, class: class})
+			targets = append(targets, upgradeTarget{name: name, plugin: p, class: class, named: named})
 		}
 	}
 	if len(names) == 0 {
@@ -105,11 +117,11 @@ type upgradeOutcome int
 const (
 	upgraded upgradeOutcome = iota
 	upToDate
-	upgradeSkipped // filled by the pinned skip (#43)
+	upgradeSkipped // pinned
 	upgradeFailed
 )
 
-func upgradePlugins(cmd *cobra.Command, reg *registry.Registry, names []string) error {
+func upgradePlugins(cmd *cobra.Command, reg *registry.Registry, names []string, allowUnverified bool) error {
 	targets := upgradeTargets(reg, names)
 	out := cmd.OutOrStdout()
 	if len(targets) == 0 {
@@ -120,7 +132,7 @@ func upgradePlugins(cmd *cobra.Command, reg *registry.Registry, names []string) 
 	var counts [upgradeFailed + 1]int
 	var failures []error
 	for _, t := range targets {
-		outcome, err := upgradeOne(cmd, out, reg, t)
+		outcome, err := upgradeOne(cmd, out, reg, t, allowUnverified)
 		counts[outcome]++
 		if err != nil {
 			fmt.Fprintf(out, "%s failed: %v\n", t.name, err)
@@ -134,18 +146,27 @@ func upgradePlugins(cmd *cobra.Command, reg *registry.Registry, names []string) 
 
 // upgradeOne processes one target. A failure returns upgradeFailed and its
 // reason, without the plugin name.
-func upgradeOne(cmd *cobra.Command, out io.Writer, reg *registry.Registry, t upgradeTarget) (upgradeOutcome, error) {
+func upgradeOne(cmd *cobra.Command, out io.Writer, reg *registry.Registry, t upgradeTarget, allowUnverified bool) (upgradeOutcome, error) {
 	switch t.class {
 	case upgradeNotInstalled:
 		return upgradeFailed, errors.New("not installed in the Plugin registry")
 	case upgradeLocalPath:
 		return upgradeFailed, errors.New("installed from a local path; rebuild it instead")
+	case upgradePinned:
+		fmt.Fprintf(out, "%s pinned at %s, skipped", t.name, t.plugin.Manifest.Tag)
+		if t.named {
+			fmt.Fprintf(out, "; run 'mf plugin install %s --force' to unpin", t.name)
+		}
+		fmt.Fprintln(out)
+		return upgradeSkipped, nil
 	case upgradeCandidate, upgradeOmitted:
+		// A candidate is upgraded below; upgradeTargets never returns an
+		// omitted plugin.
 	}
-	return upgradePlugin(cmd, out, reg, t.name, t.plugin.Manifest)
+	return upgradePlugin(cmd, out, reg, t.name, t.plugin.Manifest, allowUnverified)
 }
 
-func upgradePlugin(cmd *cobra.Command, out io.Writer, reg *registry.Registry, name string, m *registry.Manifest) (upgradeOutcome, error) {
+func upgradePlugin(cmd *cobra.Command, out io.Writer, reg *registry.Registry, name string, m *registry.Manifest, allowUnverified bool) (upgradeOutcome, error) {
 	ctx, progress := cmd.Context(), cmd.ErrOrStderr()
 	tags, err := latestTags(ctx, m.RepoURL, progress)
 	if err != nil {
@@ -160,7 +181,7 @@ func upgradePlugin(cmd *cobra.Command, out io.Writer, reg *registry.Registry, na
 		fmt.Fprintf(out, "%s %s up to date\n", name, m.Tag)
 		return upToDate, nil
 	}
-	next, err := installFirstTag(ctx, reg, m.RepoURL, name, tags, RemoteInstallOptions{Force: true, Progress: progress})
+	next, err := installFirstTag(ctx, reg, m.RepoURL, name, tags, RemoteInstallOptions{Force: true, AllowUnverified: allowUnverified, Progress: progress})
 	if err != nil {
 		return upgradeFailed, err
 	}

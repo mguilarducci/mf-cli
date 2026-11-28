@@ -46,7 +46,15 @@ func newPluginFixture(t *testing.T, reg *registry.Registry, name string) *upgrad
 // release tags the repository and publishes a matching release.
 func (f *upgradeFixture) release(t *testing.T, tag, output string, corrupt bool) {
 	t.Helper()
-	f.rel.publish(tag, []byte("#!/bin/sh\necho "+output+"\n"), corrupt)
+	f.rel.publish(tag, []byte("#!/bin/sh\necho "+output+"\n"), corrupt, false)
+	git(t, f.repoDir, "tag", tag)
+}
+
+// releaseUnverified tags the repository and publishes a matching release
+// with no checksums file.
+func (f *upgradeFixture) releaseUnverified(t *testing.T, tag, output string) {
+	t.Helper()
+	f.rel.publish(tag, []byte("#!/bin/sh\necho "+output+"\n"), false, true)
 	git(t, f.repoDir, "tag", tag)
 }
 
@@ -200,7 +208,7 @@ func TestPluginUpgradeHelp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"installed from a repository", "local path", "PATH"} {
+	for _, want := range []string{"installed from a repository", "local path", "PATH", "--pin", "--allow-unverified"} {
 		if !strings.Contains(help, want) {
 			t.Errorf("mf plugin upgrade --help lacks %q:\n%s", want, help)
 		}
@@ -396,5 +404,122 @@ func TestPluginUpgradeRepeatedNameCountsOnce(t *testing.T) {
 	}
 	if strings.Contains(out, "alpha v0.2.0 up to date") {
 		t.Errorf("stdout = %q; the repeated name was processed twice", out)
+	}
+}
+
+func TestPluginUpgradeNamedPinnedIsSkipped(t *testing.T) {
+	f := newUpgradeFixture(t)
+	f.release(t, "v0.1.0", "one", false)
+	if out, errOut, err := runMFSplit(t, f.reg, "plugin", "install", f.repoURL, "--yes", "--pin", "v0.1.0"); err != nil {
+		t.Fatalf("install --pin: %v\nstdout: %s\nstderr: %s", err, out, errOut)
+	}
+	f.release(t, "v0.2.0", "two", false)
+	before := f.rel.downloads.Load()
+
+	out, errOut, err := runMFSplit(t, f.reg, "plugin", "upgrade", "hello")
+	if err != nil {
+		t.Fatalf("upgrade: %v\nstdout: %s\nstderr: %s", err, out, errOut)
+	}
+	if !strings.Contains(out, "hello pinned at v0.1.0, skipped") {
+		t.Errorf("stdout = %q; want pinned at v0.1.0, skipped", out)
+	}
+	if !strings.Contains(out, "mf plugin install hello --force") {
+		t.Errorf("stdout = %q; want how to unpin", out)
+	}
+	if got := f.rel.downloads.Load() - before; got != 0 {
+		t.Errorf("release server served %d asset request(s); want none", got)
+	}
+	if got := f.listedTag(t); got != "v0.1.0" {
+		t.Errorf("plugin list VERSION = %q; want v0.1.0", got)
+	}
+}
+
+func TestPluginUpgradeNamedLocalPathErrors(t *testing.T) {
+	t.Parallel()
+	reg := registry.New(registry.Env{PluginDir: t.TempDir(), GOOS: runtime.GOOS})
+	src := writeExecutable(t, filepath.Join(t.TempDir(), "mf-hello"))
+	if out, _, err := runMFSplit(t, reg, "plugin", "install", src); err != nil {
+		t.Fatalf("install: %v (%s)", err, out)
+	}
+
+	_, _, err := runMFSplit(t, reg, "plugin", "upgrade", "hello")
+	if err == nil || !strings.Contains(err.Error(), "installed from a local path; rebuild it instead") {
+		t.Errorf("upgrade err = %v; want local path, rebuild it", err)
+	}
+}
+
+func TestPluginUpgradeUnverifiedReleaseNeedsAllowUnverified(t *testing.T) {
+	f := newUpgradeFixture(t)
+	f.release(t, "v0.1.0", "one", false)
+	f.install(t)
+	f.releaseUnverified(t, "v0.2.0", "two")
+
+	_, _, err := runMFSplit(t, f.reg, "plugin", "upgrade", "hello")
+	if err == nil || !strings.Contains(err.Error(), "--allow-unverified") {
+		t.Fatalf("upgrade err = %v; want refusal naming --allow-unverified", err)
+	}
+	if got := f.listedTag(t); got != "v0.1.0" {
+		t.Errorf("plugin list VERSION = %q; want v0.1.0 kept", got)
+	}
+
+	out, errOut, err := runMFSplit(t, f.reg, "plugin", "upgrade", "hello", "--allow-unverified")
+	if err != nil {
+		t.Fatalf("upgrade --allow-unverified: %v\nstdout: %s\nstderr: %s", err, out, errOut)
+	}
+	if !strings.Contains(out, "hello v0.1.0 → v0.2.0") {
+		t.Errorf("stdout = %q; want the result line naming the old and new tag", out)
+	}
+	if got := f.listedTag(t); got != "v0.2.0" {
+		t.Errorf("plugin list VERSION = %q; want v0.2.0", got)
+	}
+}
+
+func TestPluginUpgradeUnverifiedInstallDoesNotCarryPermission(t *testing.T) {
+	f := newUpgradeFixture(t)
+	f.releaseUnverified(t, "v0.1.0", "one")
+	if out, errOut, err := runMFSplit(t, f.reg, "plugin", "install", f.repoURL, "--yes", "--allow-unverified"); err != nil {
+		t.Fatalf("install --allow-unverified: %v\nstdout: %s\nstderr: %s", err, out, errOut)
+	}
+	f.releaseUnverified(t, "v0.2.0", "two")
+
+	_, _, err := runMFSplit(t, f.reg, "plugin", "upgrade", "hello")
+	if err == nil || !strings.Contains(err.Error(), "--allow-unverified") {
+		t.Fatalf("upgrade err = %v; want refusal naming --allow-unverified", err)
+	}
+	if got := f.listedTag(t); got != "v0.1.0" {
+		t.Errorf("plugin list VERSION = %q; want v0.1.0 kept", got)
+	}
+}
+
+func TestPluginUpgradeBarePinnedIsSkippedWithoutHint(t *testing.T) {
+	reg := registry.New(registry.Env{PluginDir: t.TempDir(), GOOS: runtime.GOOS})
+	pinned, alpha := newPluginFixture(t, reg, "pinned"), newPluginFixture(t, reg, "alpha")
+	pinned.release(t, "v0.1.0", "one", false)
+	if out, errOut, err := runMFSplit(t, reg, "plugin", "install", pinned.repoURL, "--yes", "--pin", "v0.1.0"); err != nil {
+		t.Fatalf("install --pin: %v\nstdout: %s\nstderr: %s", err, out, errOut)
+	}
+	pinned.release(t, "v0.2.0", "two", false)
+	alpha.release(t, "v0.1.0", "one", false)
+	alpha.install(t)
+	alpha.release(t, "v0.2.0", "two", false)
+	before := pinned.rel.downloads.Load()
+
+	out, errOut, err := runMFSplit(t, reg, "plugin", "upgrade")
+	if err != nil {
+		t.Fatalf("upgrade: %v\nstdout: %s\nstderr: %s", err, out, errOut)
+	}
+	for _, want := range []string{"pinned pinned at v0.1.0, skipped\n", "alpha v0.1.0 → v0.2.0", "1 upgraded, 0 up to date, 1 skipped, 0 failed"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("stdout = %q; want %q", out, want)
+		}
+	}
+	if strings.Contains(out, "--force") {
+		t.Errorf("stdout = %q; a bare run gives no unpin hint", out)
+	}
+	if got := pinned.rel.downloads.Load() - before; got != 0 {
+		t.Errorf("pinned release server served %d asset request(s); want none", got)
+	}
+	if got := pinned.listedTag(t); got != "v0.1.0" {
+		t.Errorf("pinned VERSION = %q; want v0.1.0", got)
 	}
 }
