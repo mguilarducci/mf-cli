@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -54,6 +55,11 @@ echo "==> installed to $4/mf"
 
 func newUpgradeHarness(t *testing.T, latestTag string) *upgradeHarness {
 	t.Helper()
+	if runtime.GOOS == windowsGOOS {
+		// mf upgrade runs install.sh with bash and supports ~/.local/bin
+		// installs only; install.sh does not run on Windows.
+		t.Skip("mf upgrade end-to-end tests need a Unix install.sh environment")
+	}
 	home := t.TempDir()
 	if resolved, err := filepath.EvalSymlinks(home); err == nil {
 		home = resolved
@@ -205,7 +211,7 @@ func TestUpgradeRefusesPlaintextRedirectForScript(t *testing.T) {
 	}
 
 	stdout, _, err := h.run("upgrade", "--yes")
-	if err == nil || !strings.Contains(err.Error(), "plaintext") {
+	if err == nil || !strings.Contains(err.Error(), "refusing to download http://mf-upgrade.invalid/install.sh over plaintext HTTP") {
 		t.Fatalf("mf upgrade --yes error = %v; want the plaintext redirect refused\nstdout:\n%s", err, stdout)
 	}
 	data, readErr := os.ReadFile(h.exe)
@@ -218,16 +224,17 @@ func TestUpgradeRefusesPlaintextRedirectForScript(t *testing.T) {
 }
 
 func TestUpgradeHelp(t *testing.T) {
-	h := newUpgradeHarness(t, "v0.2.0")
+	t.Parallel()
+	reg := registry.New(registry.Env{PluginDir: t.TempDir(), GOOS: runtime.GOOS})
 
-	rootHelp, _, err := h.run("--help")
+	rootHelp, err := runMF(t, reg, "--help")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(rootHelp, "upgrade ") {
 		t.Errorf("mf --help does not list upgrade:\n%s", rootHelp)
 	}
-	help, _, err := h.run("upgrade", "--help")
+	help, err := runMF(t, reg, "upgrade", "--help")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -337,5 +344,20 @@ func TestUpgradeReportsReleasesAPIFailures(t *testing.T) {
 				t.Errorf("install.sh was requested %d times; want none", n)
 			}
 		})
+	}
+}
+
+func TestUpgradeRefusesNonHTTPSRedirectForScript(t *testing.T) {
+	h := newUpgradeHarness(t, "v0.2.0")
+	h.scriptHandler = func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "ftp://mf-upgrade.invalid/install.sh", http.StatusFound)
+	}
+
+	stdout, _, err := h.run("upgrade", "--yes")
+	if err == nil || !strings.Contains(err.Error(), "download install.sh") || !strings.Contains(err.Error(), "downloads must use https") {
+		t.Fatalf("mf upgrade --yes error = %v; want the non-HTTPS redirect refused\nstdout:\n%s", err, stdout)
+	}
+	if strings.Contains(err.Error(), "plugin") {
+		t.Errorf("error = %q; an mf upgrade download is not a plugin download", err)
 	}
 }

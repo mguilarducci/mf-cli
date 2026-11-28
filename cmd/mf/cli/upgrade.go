@@ -24,6 +24,7 @@ const (
 	githubAPIURL       = "https://api.github.com"
 	installScriptURL   = "https://raw.githubusercontent.com/" + mfRepo + "/main/scripts/install.sh"
 	maxReleaseAPISize  = 1 << 20
+	maxInstallScript   = 1 << 20
 	installScriptShell = "/bin/bash"
 	releasesPageURL    = "https://github.com/" + mfRepo + "/releases"
 	devVersion         = "dev"
@@ -122,7 +123,7 @@ func runUpgrade(cmd *cobra.Command, env UpgradeEnv) error {
 		return nil
 	}
 
-	script, err := httpGetSmall(ctx, env.ScriptURL)
+	script, err := httpGetLimited(ctx, env.ScriptURL, maxInstallScript)
 	if err != nil {
 		return fmt.Errorf("download install.sh: %w", err)
 	}
