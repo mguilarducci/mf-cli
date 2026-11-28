@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -26,6 +27,8 @@ const (
 	maxReleaseAPISize  = 1 << 20
 	maxInstallScript   = 1 << 20
 	installScriptShell = "/bin/bash"
+	releasesPageURL    = "https://github.com/" + mfRepo + "/releases"
+	devVersion         = "dev"
 )
 
 // UpgradeEnv is what `mf upgrade` depends on from the outside world, so tests
@@ -40,6 +43,8 @@ type UpgradeEnv struct {
 	Executable func() (string, error)
 	// Version is the running mf's version, as `mf --version` prints it.
 	Version string
+	// GOOS is the operating system mf runs on.
+	GOOS string
 	// IsTerminal reports whether stdin is a terminal a user can answer the
 	// confirmation prompt from.
 	IsTerminal func() bool
@@ -52,6 +57,7 @@ func DefaultUpgradeEnv() UpgradeEnv {
 		ScriptURL:      installScriptURL,
 		Executable:     resolvedExecutable,
 		Version:        versioninfo.Version,
+		GOOS:           runtime.GOOS,
 		IsTerminal:     stdinIsTerminal,
 	}
 }
@@ -75,8 +81,14 @@ func newUpgradeCmd(env UpgradeEnv) *cobra.Command {
 		Short: "Upgrade mf to the latest release",
 		Long: `Upgrade mf to the latest GitHub release.
 
-mf upgrade works on an mf installed by install.sh into ~/.local/bin. It
-checks the latest release and, if it is newer, downloads install.sh over HTTPS
+mf upgrade works on an mf installed by install.sh into ~/.local/bin, or
+into $MF_INSTALL_DIR when that variable is set to an absolute path. An mf
+anywhere else is refused; reinstall it with install.sh. A dev build counts
+as an unknown version and is always offered the latest release. Windows is
+not supported; download the release from
+https://github.com/mguilarducci/mf-cli/releases.
+
+It checks the latest release and, if it is newer, downloads install.sh over HTTPS
 and runs it with the release tag and the directory of the running mf, then
 checks that the new binary reports that release.
 
@@ -99,6 +111,9 @@ func runUpgrade(cmd *cobra.Command, env UpgradeEnv, yes bool) error {
 	ctx := cmd.Context()
 	out := cmd.OutOrStdout()
 
+	if env.GOOS == windowsGOOS {
+		return fmt.Errorf("mf upgrade does not support Windows; download the latest release from %s", releasesPageURL)
+	}
 	exe, err := env.Executable()
 	if err != nil {
 		return err
@@ -107,7 +122,7 @@ func runUpgrade(cmd *cobra.Command, env UpgradeEnv, yes bool) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "Detected mf %s (install.sh install) at %s\n", env.Version, exe)
+	fmt.Fprintf(out, "Detected %s at %s\n", detectedInstall(env.Version), exe)
 
 	tag, err := latestReleaseTag(ctx, env.ReleasesAPIURL)
 	if err != nil {
@@ -147,6 +162,17 @@ func runUpgrade(cmd *cobra.Command, env UpgradeEnv, yes bool) error {
 	return nil
 }
 
+// detectedInstall describes the running mf for the "Detected" line; a dev
+// build has an unknown version.
+func detectedInstall(version string) string {
+	if isDevVersion(version) {
+		return "mf, an unknown version (dev build, install.sh install)"
+	}
+	return "mf " + version + " (install.sh install)"
+}
+
+func isDevVersion(version string) bool { return version == devVersion }
+
 // confirmUpgrade shows the equivalent shell command and asks the user to
 // confirm. An empty answer, "y" or "yes" confirms.
 func confirmUpgrade(cmd *cobra.Command, env UpgradeEnv, tag, dir string) (bool, error) {
@@ -173,10 +199,15 @@ func confirmUpgrade(cmd *cobra.Command, env UpgradeEnv, tag, dir string) (bool, 
 }
 
 // installShDir returns the directory of exe when it is an install.sh
-// install: mf inside ~/.local/bin.
+// install: mf inside ~/.local/bin, or inside $MF_INSTALL_DIR when it is set
+// to an absolute path. A relative MF_INSTALL_DIR is ignored, since it would
+// depend on the directory mf upgrade runs from.
 func installShDir(exe string) (string, error) {
 	dir := filepath.Dir(exe)
 	if filepath.Base(exe) == "mf" {
+		if custom := os.Getenv("MF_INSTALL_DIR"); filepath.IsAbs(custom) && samePath(dir, custom) {
+			return dir, nil
+		}
 		if home, err := os.UserHomeDir(); err == nil && samePath(dir, filepath.Join(home, ".local", "bin")) {
 			return dir, nil
 		}
@@ -202,8 +233,13 @@ func latestReleaseTag(ctx context.Context, apiURL string) (string, error) {
 		return "", fmt.Errorf("could not resolve the latest release: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("could not resolve the latest release (HTTP %d)", resp.StatusCode)
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusForbidden, http.StatusTooManyRequests:
+		// Same wording and punctuation as install.sh's rate-limit message.
+		return "", fmt.Errorf("GitHub's API rate limit is exhausted (HTTP %d). Wait and re-run, or install a specific version with install.sh --version vX.Y.Z.", resp.StatusCode) //nolint:revive,staticcheck // matches install.sh
+	default:
+		return "", fmt.Errorf("could not resolve the latest release (HTTP %d); releases: %s", resp.StatusCode, releasesPageURL)
 	}
 	var release struct {
 		TagName string `json:"tag_name"`
@@ -218,8 +254,12 @@ func latestReleaseTag(ctx context.Context, apiURL string) (string, error) {
 }
 
 // displayVersion renders a version in tag form ("v0.1.0"), whether or not it
-// has the leading "v" that `mf --version` leaves out.
+// has the leading "v" that `mf --version` leaves out. A dev build has no
+// release version, so it renders as "an unknown version".
 func displayVersion(version string) string {
+	if isDevVersion(version) {
+		return "an unknown version"
+	}
 	return "v" + strings.TrimPrefix(version, "v")
 }
 

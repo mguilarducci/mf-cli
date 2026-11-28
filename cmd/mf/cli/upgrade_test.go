@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -28,8 +29,12 @@ type upgradeHarness struct {
 	script     string
 	scriptHits atomic.Int32
 	// version is the running mf's version.
-	version       string
+	version string
+	// goos is the OS mf upgrade believes it runs on.
+	goos          string
 	scriptHandler http.HandlerFunc
+	// releaseStatus, when non-zero, is the status the Releases API answers.
+	releaseStatus int
 	// stdin is what the user types; terminal is whether stdin is a terminal.
 	stdin    string
 	terminal bool
@@ -53,18 +58,25 @@ echo "==> installed to $4/mf"
 
 func newUpgradeHarness(t *testing.T, latestTag string) *upgradeHarness {
 	t.Helper()
-	if runtime.GOOS == windowsGOOS {
-		// mf upgrade runs install.sh with bash and supports ~/.local/bin
-		// installs only; install.sh does not run on Windows.
-		t.Skip("mf upgrade end-to-end tests need a Unix install.sh environment")
-	}
 	home := t.TempDir()
 	if resolved, err := filepath.EvalSymlinks(home); err == nil {
 		home = resolved
 	}
 	t.Setenv("HOME", home)
 	t.Setenv("MF_INSTALL_DIR", "")
-	h := &upgradeHarness{t: t, latestTag: latestTag, version: "0.1.0", installDir: filepath.Join(home, ".local", "bin")}
+	return newUpgradeHarnessIn(t, latestTag, filepath.Join(home, ".local", "bin"))
+}
+
+// newUpgradeHarnessIn is newUpgradeHarness with mf installed in installDir.
+// HOME must already be set.
+func newUpgradeHarnessIn(t *testing.T, latestTag, installDir string) *upgradeHarness {
+	t.Helper()
+	if runtime.GOOS == windowsGOOS {
+		// mf upgrade runs install.sh with bash and supports ~/.local/bin
+		// installs only; install.sh does not run on Windows.
+		t.Skip("mf upgrade end-to-end tests need a Unix install.sh environment")
+	}
+	h := &upgradeHarness{t: t, latestTag: latestTag, version: "0.1.0", goos: "linux", installDir: installDir}
 	h.exe = filepath.Join(h.installDir, "mf")
 	if err := os.MkdirAll(h.installDir, 0o750); err != nil {
 		t.Fatal(err)
@@ -76,6 +88,10 @@ func newUpgradeHarness(t *testing.T, latestTag string) *upgradeHarness {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/repos/mguilarducci/mf-cli/releases/latest", func(w http.ResponseWriter, _ *http.Request) {
+		if h.releaseStatus != 0 {
+			w.WriteHeader(h.releaseStatus)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprintf(w, `{"tag_name": %q}`, h.latestTag)
 	})
@@ -100,7 +116,16 @@ func (h *upgradeHarness) env() UpgradeEnv {
 		ScriptURL:      h.server.URL + "/install.sh",
 		Executable:     func() (string, error) { return h.exe, nil },
 		Version:        h.version,
+		GOOS:           h.goos,
 		IsTerminal:     func() bool { return h.terminal },
+	}
+}
+
+// assertNoScript fails the test if install.sh was downloaded.
+func (h *upgradeHarness) assertNoScript() {
+	h.t.Helper()
+	if n := h.scriptHits.Load(); n != 0 {
+		h.t.Errorf("install.sh was requested %d times; want none", n)
 	}
 }
 
@@ -155,9 +180,7 @@ func TestUpgradeUpToDateDownloadsNothing(t *testing.T) {
 	if !strings.Contains(stdout, "up to date") {
 		t.Errorf("stdout = %q; want it to say up to date", stdout)
 	}
-	if n := h.scriptHits.Load(); n != 0 {
-		t.Errorf("install.sh was requested %d times; want none", n)
-	}
+	h.assertNoScript()
 	if strings.Contains(stdout, "upgrade complete") {
 		t.Errorf("stdout = %q; want no upgrade", stdout)
 	}
@@ -226,10 +249,139 @@ func TestUpgradeHelp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"install.sh", "~/.local/bin", "--yes", "mf plugin upgrade"} {
+	for _, want := range []string{"install.sh", "~/.local/bin", "$MF_INSTALL_DIR", "dev build", "Windows", "--yes", "mf plugin upgrade"} {
 		if !strings.Contains(help, want) {
 			t.Errorf("mf upgrade --help lacks %q:\n%s", want, help)
 		}
+	}
+}
+
+func TestUpgradeInstallsIntoMFInstallDir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
+	h := newUpgradeHarnessIn(t, "v0.2.0", filepath.Join(dir, "custom-bin"))
+	t.Setenv("MF_INSTALL_DIR", h.installDir)
+
+	stdout, stderr, err := h.run("upgrade", "--yes")
+	if err != nil {
+		t.Fatalf("mf upgrade --yes: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "mf upgrade complete: v0.2.0 installed to "+h.exe) {
+		t.Errorf("stdout = %q; want the upgrade to complete in $MF_INSTALL_DIR", stdout)
+	}
+	data, err := os.ReadFile(h.exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "mf version 0.2.0") {
+		t.Errorf("installed mf = %q; want the binary the script wrote", data)
+	}
+}
+
+func TestUpgradeRefusesUnsupportedInstallation(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("MF_INSTALL_DIR", "")
+	h := newUpgradeHarnessIn(t, "v0.2.0", filepath.Join(t.TempDir(), "usr", "local", "bin"))
+
+	stdout, _, err := h.run("upgrade", "--yes")
+	want := "unsupported installation at " + h.exe + "; reinstall with install.sh"
+	if err == nil || err.Error() != want {
+		t.Fatalf("mf upgrade --yes error = %v; want %q\nstdout:\n%s", err, want, stdout)
+	}
+	h.assertNoScript()
+	data, readErr := os.ReadFile(h.exe)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if !strings.Contains(string(data), "0.1.0 (old)") {
+		t.Errorf("mf changed to %q; want it untouched", data)
+	}
+}
+
+func TestUpgradeIgnoresRelativeMFInstallDir(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	parent := t.TempDir()
+	h := newUpgradeHarnessIn(t, "v0.2.0", filepath.Join(parent, "custom-bin"))
+	t.Chdir(parent)
+	t.Setenv("MF_INSTALL_DIR", "custom-bin")
+
+	stdout, _, err := h.run("upgrade", "--yes")
+	want := "unsupported installation at " + h.exe + "; reinstall with install.sh"
+	if err == nil || err.Error() != want {
+		t.Fatalf("mf upgrade --yes error = %v; want %q\nstdout:\n%s", err, want, stdout)
+	}
+	h.assertNoScript()
+}
+
+func TestUpgradeRefusesWindows(t *testing.T) {
+	h := newUpgradeHarness(t, "v0.2.0")
+	h.goos = "windows"
+
+	stdout, _, err := h.run("upgrade", "--yes")
+	if err == nil || !strings.Contains(err.Error(), "https://github.com/mguilarducci/mf-cli/releases") {
+		t.Fatalf("mf upgrade --yes error = %v; want a refusal naming the releases page\nstdout:\n%s", err, stdout)
+	}
+	h.assertNoScript()
+}
+
+func TestUpgradeReinstallsDevBuild(t *testing.T) {
+	h := newUpgradeHarness(t, "v0.1.0")
+	h.version = "dev"
+
+	stdout, stderr, err := h.run("upgrade", "--yes")
+	if err != nil {
+		t.Fatalf("mf upgrade --yes: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "Detected mf, an unknown version (dev build, install.sh install) at "+h.exe) {
+		t.Errorf("stdout = %q; want the detected line to call dev an unknown version", stdout)
+	}
+	if !strings.Contains(stdout, "mf upgrade complete: v0.1.0 installed to "+h.exe) {
+		t.Errorf("stdout = %q; want the release reinstalled", stdout)
+	}
+}
+
+func TestUpgradePromptCallsDevBuildAnUnknownVersion(t *testing.T) {
+	h := newUpgradeHarness(t, "v0.2.0")
+	h.version = "dev"
+	h.terminal = true
+	h.stdin = "\n"
+
+	stdout, stderr, err := h.run("upgrade")
+	if err != nil {
+		t.Fatalf("mf upgrade: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "Upgrade mf an unknown version → v0.2.0? [Y/n]") {
+		t.Errorf("stdout = %q; want the prompt to upgrade from an unknown version", stdout)
+	}
+	if !strings.Contains(stdout, "mf upgrade complete: v0.2.0 installed to "+h.exe) {
+		t.Errorf("stdout = %q; want the upgrade to run after Enter", stdout)
+	}
+}
+
+func TestUpgradeReportsReleasesAPIFailures(t *testing.T) {
+	const rateLimit = "GitHub's API rate limit is exhausted (HTTP %d). Wait and re-run, or install a specific version with install.sh --version vX.Y.Z."
+	for _, tc := range []struct {
+		status int
+		want   string
+	}{
+		{http.StatusForbidden, fmt.Sprintf(rateLimit, http.StatusForbidden)},
+		{http.StatusTooManyRequests, fmt.Sprintf(rateLimit, http.StatusTooManyRequests)},
+		{http.StatusInternalServerError, "could not resolve the latest release (HTTP 500)"},
+	} {
+		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
+			h := newUpgradeHarness(t, "v0.2.0")
+			h.releaseStatus = tc.status
+
+			_, _, err := h.run("upgrade", "--yes")
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("mf upgrade --yes error = %v; want it to contain %q", err, tc.want)
+			}
+			h.assertNoScript()
+		})
 	}
 }
 
