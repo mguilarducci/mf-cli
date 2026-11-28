@@ -254,8 +254,12 @@ func latestReleaseTag(ctx context.Context, apiURL string) (string, error) {
 }
 
 // displayVersion renders a version in tag form ("v0.1.0"), whether or not it
-// has the leading "v" that `mf --version` leaves out.
+// has the leading "v" that `mf --version` leaves out. A dev build has no
+// release version, so it renders as "an unknown version".
 func displayVersion(version string) string {
+	if isDevVersion(version) {
+		return "an unknown version"
+	}
 	return "v" + strings.TrimPrefix(version, "v")
 }
 

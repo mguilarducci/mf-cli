@@ -344,6 +344,24 @@ func TestUpgradeReinstallsDevBuild(t *testing.T) {
 	}
 }
 
+func TestUpgradePromptCallsDevBuildAnUnknownVersion(t *testing.T) {
+	h := newUpgradeHarness(t, "v0.2.0")
+	h.version = "dev"
+	h.terminal = true
+	h.stdin = "\n"
+
+	stdout, stderr, err := h.run("upgrade")
+	if err != nil {
+		t.Fatalf("mf upgrade: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "Upgrade mf an unknown version → v0.2.0? [Y/n]") {
+		t.Errorf("stdout = %q; want the prompt to upgrade from an unknown version", stdout)
+	}
+	if !strings.Contains(stdout, "mf upgrade complete: v0.2.0 installed to "+h.exe) {
+		t.Errorf("stdout = %q; want the upgrade to run after Enter", stdout)
+	}
+}
+
 func TestUpgradeReportsReleasesAPIFailures(t *testing.T) {
 	const rateLimit = "GitHub's API rate limit is exhausted (HTTP %d). Wait and re-run, or install a specific version with install.sh --version vX.Y.Z."
 	for _, tc := range []struct {
