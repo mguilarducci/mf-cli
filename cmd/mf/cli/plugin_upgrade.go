@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 
 	"github.com/spf13/cobra"
@@ -38,40 +39,63 @@ accepted at install.`,
 	}
 }
 
-// upgradeTarget is a plugin an upgrade run processes: its manifest, or the
-// reason it cannot be upgraded.
-type upgradeTarget struct {
-	name     string
-	manifest *registry.Manifest
-	err      error
+// upgradeClass is what upgrade does with a plugin, decided before any
+// network work.
+type upgradeClass int
+
+const (
+	upgradeCandidate    upgradeClass = iota // installed from a repository: resolve its latest tag
+	upgradeLocalPath                        // installed from a local path and named: an error, rebuild it instead
+	upgradeNotInstalled                     // named but not a Managed plugin: an error
+	upgradeOmitted                          // not upgradable in a bare run: left out silently
+)
+
+// classifyUpgrade decides what upgrade does with p. named is whether the
+// user named it; a bare run passes every plugin on the Search path.
+func classifyUpgrade(p registry.Plugin, named bool) upgradeClass {
+	switch {
+	case !named && (!p.Managed || p.Manifest == nil):
+		return upgradeOmitted
+	case !p.Managed:
+		return upgradeNotInstalled
+	case p.Manifest == nil:
+		return upgradeLocalPath
+	default:
+		return upgradeCandidate
+	}
 }
 
-// upgradeTargets lists what an upgrade run processes, in order, before any
-// network work. A bare run takes every Managed plugin installed from a
-// repository; named plugins that are missing or installed from a local path
-// carry an error instead.
+// upgradeTarget is a plugin an upgrade run processes and its class.
+type upgradeTarget struct {
+	name   string
+	plugin registry.Plugin // zero when the named plugin is not found
+	class  upgradeClass
+}
+
+// upgradeTargets lists what an upgrade run processes, in order: every
+// plugin on the Search path for a bare run, else each distinct name.
+// Omitted plugins are left out.
 func upgradeTargets(reg *registry.Registry, names []string) []upgradeTarget {
 	var targets []upgradeTarget
+	add := func(name string, p registry.Plugin, named bool) {
+		if class := classifyUpgrade(p, named); class != upgradeOmitted {
+			targets = append(targets, upgradeTarget{name: name, plugin: p, class: class})
+		}
+	}
 	if len(names) == 0 {
 		for _, p := range reg.List() {
-			if p.Managed && p.Manifest != nil {
-				targets = append(targets, upgradeTarget{name: p.Name, manifest: p.Manifest})
-			}
+			add(p.Name, p, false)
 		}
 		return targets
 	}
+	seen := map[string]bool{}
 	for _, name := range names {
-		t := upgradeTarget{name: name}
-		p, ok := reg.Resolve(name)
-		switch {
-		case !ok || !p.Managed:
-			t.err = fmt.Errorf("upgrade plugin: %q is not installed in the Plugin registry", name)
-		case p.Manifest == nil:
-			t.err = fmt.Errorf("upgrade plugin: %q was installed from a local path; rebuild it instead", name)
-		default:
-			t.manifest = p.Manifest
+		if seen[name] {
+			continue
 		}
-		targets = append(targets, t)
+		seen[name] = true
+		p, _ := reg.Resolve(name)
+		add(name, p, true)
 	}
 	return targets
 }
@@ -81,7 +105,7 @@ type upgradeOutcome int
 const (
 	upgraded upgradeOutcome = iota
 	upToDate
-	upgradeSkipped
+	upgradeSkipped // filled by the pinned skip (#43)
 	upgradeFailed
 )
 
@@ -96,14 +120,11 @@ func upgradePlugins(cmd *cobra.Command, reg *registry.Registry, names []string) 
 	var counts [upgradeFailed + 1]int
 	var failures []error
 	for _, t := range targets {
-		err := t.err
-		outcome := upgradeFailed
-		if err == nil {
-			outcome, err = upgradePlugin(cmd, reg, t.name, t.manifest)
-		}
+		outcome, err := upgradeOne(cmd, out, reg, t)
 		counts[outcome]++
 		if err != nil {
-			failures = append(failures, err)
+			fmt.Fprintf(out, "%s failed: %v\n", t.name, err)
+			failures = append(failures, fmt.Errorf("upgrade plugin: %q: %w", t.name, err))
 		}
 	}
 	fmt.Fprintf(out, "Summary: %d upgraded, %d up to date, %d skipped, %d failed\n",
@@ -111,11 +132,24 @@ func upgradePlugins(cmd *cobra.Command, reg *registry.Registry, names []string) 
 	return errors.Join(failures...)
 }
 
-func upgradePlugin(cmd *cobra.Command, reg *registry.Registry, name string, m *registry.Manifest) (upgradeOutcome, error) {
+// upgradeOne processes one target. A failure returns upgradeFailed and its
+// reason, without the plugin name.
+func upgradeOne(cmd *cobra.Command, out io.Writer, reg *registry.Registry, t upgradeTarget) (upgradeOutcome, error) {
+	switch t.class {
+	case upgradeNotInstalled:
+		return upgradeFailed, errors.New("not installed in the Plugin registry")
+	case upgradeLocalPath:
+		return upgradeFailed, errors.New("installed from a local path; rebuild it instead")
+	case upgradeCandidate, upgradeOmitted:
+	}
+	return upgradePlugin(cmd, out, reg, t.name, t.plugin.Manifest)
+}
+
+func upgradePlugin(cmd *cobra.Command, out io.Writer, reg *registry.Registry, name string, m *registry.Manifest) (upgradeOutcome, error) {
 	ctx, progress := cmd.Context(), cmd.ErrOrStderr()
 	tags, err := latestTags(ctx, m.RepoURL, progress)
 	if err != nil {
-		return upgradeFailed, fmt.Errorf("upgrade plugin: %q: %w", name, err)
+		return upgradeFailed, err
 	}
 	// Only tags newer than the installed one: the install fallback to older
 	// tags must never reinstall the installed tag or downgrade.
@@ -123,13 +157,13 @@ func upgradePlugin(cmd *cobra.Command, reg *registry.Registry, name string, m *r
 		return semver.Compare(canonicalSemver(tag), canonicalSemver(m.Tag)) <= 0
 	})
 	if len(tags) == 0 {
-		fmt.Fprintf(cmd.OutOrStdout(), "%s %s up to date\n", name, m.Tag)
+		fmt.Fprintf(out, "%s %s up to date\n", name, m.Tag)
 		return upToDate, nil
 	}
 	next, err := installFirstTag(ctx, reg, m.RepoURL, name, tags, RemoteInstallOptions{Force: true, Progress: progress})
 	if err != nil {
-		return upgradeFailed, fmt.Errorf("upgrade plugin: %q: %w", name, err)
+		return upgradeFailed, err
 	}
-	fmt.Fprintf(cmd.OutOrStdout(), "%s %s → %s\n", name, m.Tag, next.Tag)
+	fmt.Fprintf(out, "%s %s → %s\n", name, m.Tag, next.Tag)
 	return upgraded, nil
 }

@@ -148,9 +148,12 @@ func TestPluginUpgradeUnknownNameErrors(t *testing.T) {
 	f.release(t, "v0.1.0", "one", false)
 	f.install(t)
 
-	_, _, err := runMFSplit(t, f.reg, "plugin", "upgrade", "nope")
-	if err == nil || !strings.Contains(err.Error(), `"nope" is not installed`) {
+	out, _, err := runMFSplit(t, f.reg, "plugin", "upgrade", "nope")
+	if err == nil || !strings.Contains(err.Error(), `"nope": not installed`) {
 		t.Errorf("upgrade nope err = %v; want not installed", err)
+	}
+	if !strings.Contains(out, "nope failed: not installed in the Plugin registry") {
+		t.Errorf("stdout = %q; want a result line for nope", out)
 	}
 }
 
@@ -338,6 +341,9 @@ func TestPluginUpgradeContinuesPastAFailure(t *testing.T) {
 	if !strings.Contains(out, "Summary: 2 upgraded, 0 up to date, 0 skipped, 1 failed") {
 		t.Errorf("stdout = %q; want the summary reporting beta's failure", out)
 	}
+	if !strings.Contains(out, "beta failed: ") || !strings.Contains(out, "checksum mismatch") {
+		t.Errorf("stdout = %q; want a result line for beta's failure", out)
+	}
 }
 
 func TestPluginUpgradeAllSucceededOrUpToDateExitsZero(t *testing.T) {
@@ -375,5 +381,20 @@ func TestPluginUpgradeNothingToUpgrade(t *testing.T) {
 	}
 	if strings.Contains(out, "Summary") {
 		t.Errorf("stdout = %q; an empty run prints no summary", out)
+	}
+}
+
+func TestPluginUpgradeRepeatedNameCountsOnce(t *testing.T) {
+	reg, _ := installedAtV1(t, "alpha")
+
+	out, errOut, err := runMFSplit(t, reg, "plugin", "upgrade", "alpha", "alpha")
+	if err != nil {
+		t.Fatalf("upgrade: %v\nstdout: %s\nstderr: %s", err, out, errOut)
+	}
+	if !strings.Contains(out, "Summary: 1 upgraded, 0 up to date, 0 skipped, 0 failed") {
+		t.Errorf("stdout = %q; want alpha counted once", out)
+	}
+	if strings.Contains(out, "alpha v0.2.0 up to date") {
+		t.Errorf("stdout = %q; the repeated name was processed twice", out)
 	}
 }
