@@ -8,24 +8,32 @@ with `mf plugin install`, and run it as `mf <name>`.
 ```sh
 mf plugin install digisac        # github.com/mguilarducci/mf-digisac
 mf plugin list                   # plugins on the Search path, with their tags
-mf plugin upgrade digisac        # move digisac to its latest release
+mf plugin upgrade                # move every repository plugin to its latest release
+mf plugin upgrade digisac        # or only digisac
 mf plugin remove digisac
 ```
 
 ### Upgrading plugins
 
-`mf plugin upgrade <name>` upgrades a Managed plugin installed from a
+`mf plugin upgrade` upgrades every Managed plugin installed from a
 repository to the newest stable semver tag of the repository recorded at
-install time:
+install time. Name one or more plugins (`mf plugin upgrade digisac foo`) to
+upgrade only those:
 
 ```console
-$ mf plugin upgrade digisac
+$ mf plugin upgrade
 digisac v0.1.0 → v0.2.0
+foo v1.2.0 up to date
+Summary: 1 upgraded, 1 up to date, 0 skipped, 0 failed
 ```
+
+Plugins are upgraded in order, and a failure in one does not stop the
+others. The exit code is non-zero if any plugin failed.
 
 A plugin already on the latest tag reports `up to date` and downloads
 nothing. The new release is verified against its `checksums.txt` and swapped
 in atomically, so a failed upgrade leaves the previous version installed.
 There is no confirmation prompt: the repository is the one accepted at
-install. Plugins installed from a local path are not upgraded; rebuild them
-instead. Progress goes to stderr and results to stdout.
+install. Plugins installed from a local path are not upgraded: a bare run
+skips them silently, and naming one is an error (rebuild it instead).
+Progress goes to stderr and results to stdout.
