@@ -1,96 +1,14 @@
 package cli
 
 import (
-	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 
 	"github.com/mguilarducci/mf-cli/cmd/mf/internal/registry"
 )
-
-// runMFSplit runs the mf command tree against reg and returns stdout and
-// stderr separately.
-func runMFSplit(t *testing.T, reg *registry.Registry, args ...string) (stdout, stderr string, err error) {
-	t.Helper()
-	root := NewRootCmd(reg)
-	var out, errOut bytes.Buffer
-	root.SetOut(&out)
-	root.SetErr(&errOut)
-	root.SetArgs(args)
-	err = root.Execute()
-	return out.String(), errOut.String(), err
-}
-
-// releases serves one release per tag, each with its own checksums.txt and
-// this platform's archive of the hello plugin.
-type releases struct {
-	t         *testing.T
-	srv       *httptest.Server
-	downloads atomic.Int32 // asset requests served, any tag
-	mu        sync.Mutex
-	byTag     map[string]servedRelease
-}
-
-type servedRelease struct {
-	archive []byte
-	digest  string
-}
-
-const helloAsset = "mf-hello_" + runtime.GOOS + "_" + runtime.GOARCH + ".tar.gz"
-
-func newReleases(t *testing.T) *releases {
-	t.Helper()
-	rs := &releases{t: t, byTag: map[string]servedRelease{}}
-	rs.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		tag := filepath.Base(filepath.Dir(r.URL.Path))
-		rs.mu.Lock()
-		rel, ok := rs.byTag[tag]
-		rs.mu.Unlock()
-		if !ok {
-			http.NotFound(w, r)
-			return
-		}
-		switch filepath.Base(r.URL.Path) {
-		case checksumsFileName:
-			fmt.Fprintf(w, "%s  %s\n", rel.digest, helloAsset)
-		case helloAsset:
-			rs.downloads.Add(1)
-			if _, err := w.Write(rel.archive); err != nil {
-				t.Errorf("serve asset: %v", err)
-			}
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	t.Cleanup(rs.srv.Close)
-	return rs
-}
-
-// publish serves a release of hello at tag whose binary prints output.
-// corrupt publishes a checksum that does not match the archive.
-func (rs *releases) publish(tag, output string, corrupt bool) {
-	rs.t.Helper()
-	body := []byte("#!/bin/sh\necho " + output + "\n")
-	archive := tarGz(rs.t, registry.New(registry.Env{GOOS: runtime.GOOS}).ExecutableName("hello"), body)
-	sum := sha256.Sum256(archive)
-	digest := hex.EncodeToString(sum[:])
-	if corrupt {
-		digest = strings.Repeat("0", 64)
-	}
-	rs.mu.Lock()
-	rs.byTag[tag] = servedRelease{archive: archive, digest: digest}
-	rs.mu.Unlock()
-}
 
 // upgradeFixture is a hello plugin repository outside the default owner,
 // with its release server, and a registry rooted at a temp dir.
@@ -98,16 +16,14 @@ type upgradeFixture struct {
 	reg     *registry.Registry
 	repoDir string
 	repoURL string
-	rel     *releases
+	rel     *release
 }
 
 func newUpgradeFixture(t *testing.T) *upgradeFixture {
 	t.Helper()
 	t.Setenv("MF_PLUGIN_ALLOW_FILE_REMOTES", "1")
-	rel := newReleases(t)
-	repoURL := gitRepo(t, map[string]string{
-		pluginMetadataFileName: "name: hello\ndescription: Says hello\ndownload_url: " + rel.srv.URL + "/{tag}/{asset}\n",
-	})
+	rel := newRelease(t, "hello")
+	repoURL := gitRepo(t, map[string]string{pluginMetadataFileName: rel.metadata()})
 	return &upgradeFixture{
 		reg:     registry.New(registry.Env{PluginDir: t.TempDir(), GOOS: runtime.GOOS}),
 		repoDir: filepath.FromSlash(strings.TrimPrefix(repoURL, "file://")),
@@ -119,7 +35,7 @@ func newUpgradeFixture(t *testing.T) *upgradeFixture {
 // release tags the repository and publishes a matching release.
 func (f *upgradeFixture) release(t *testing.T, tag, output string, corrupt bool) {
 	t.Helper()
-	f.rel.publish(tag, output, corrupt)
+	f.rel.publish(tag, []byte("#!/bin/sh\necho "+output+"\n"), corrupt)
 	git(t, f.repoDir, "tag", tag)
 }
 
