@@ -180,7 +180,7 @@ func runInstallScript(ctx context.Context, cmd *cobra.Command, script []byte, ta
 	if err != nil {
 		return err
 	}
-	run := exec.CommandContext(ctx, bash, "-s", "--", "--version", tag, "--dir", dir) //nolint:gosec // args are the release tag and our own dir
+	run := exec.CommandContext(ctx, bash, "-s", "--", "--version", tag, "--dir", dir)
 	run.Stdin = bytes.NewReader(script)
 	run.Stdout = cmd.OutOrStdout()
 	run.Stderr = cmd.ErrOrStderr()
@@ -203,7 +203,7 @@ func findBash() (string, error) {
 
 // verifyInstalledVersion runs `<bin> --version` and checks it reports tag.
 func verifyInstalledVersion(ctx context.Context, bin, tag string) error {
-	got, err := exec.CommandContext(ctx, bin, "--version").Output() //nolint:gosec // the binary install.sh just installed
+	got, err := exec.CommandContext(ctx, bin, "--version").Output()
 	if err != nil {
 		return fmt.Errorf("run %s --version: %w", bin, err)
 	}

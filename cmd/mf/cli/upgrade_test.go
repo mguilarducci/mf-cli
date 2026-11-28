@@ -24,9 +24,10 @@ type upgradeHarness struct {
 	exe        string
 	latestTag  string
 	// script is the install.sh body the server serves.
-	script        string
-	scriptStatus  int
-	scriptHits    atomic.Int32
+	script     string
+	scriptHits atomic.Int32
+	// version is the running mf's version.
+	version       string
 	scriptHandler http.HandlerFunc
 }
 
@@ -54,12 +55,12 @@ func newUpgradeHarness(t *testing.T, latestTag string) *upgradeHarness {
 	}
 	t.Setenv("HOME", home)
 	t.Setenv("MF_INSTALL_DIR", "")
-	h := &upgradeHarness{t: t, latestTag: latestTag, installDir: filepath.Join(home, ".local", "bin")}
+	h := &upgradeHarness{t: t, latestTag: latestTag, version: "0.1.0", installDir: filepath.Join(home, ".local", "bin")}
 	h.exe = filepath.Join(h.installDir, "mf")
 	if err := os.MkdirAll(h.installDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(h.exe, []byte("#!/bin/sh\necho 'mf version 0.1.0 (old)'\n"), 0o755); err != nil { //nolint:gosec // test binary
+	if err := os.WriteFile(h.exe, []byte("#!/bin/sh\necho 'mf version 0.1.0 (old)'\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	h.script = fakeInstallScript(latestTag, h.installDir, strings.TrimPrefix(latestTag, "v"))
@@ -75,27 +76,29 @@ func newUpgradeHarness(t *testing.T, latestTag string) *upgradeHarness {
 			h.scriptHandler(w, r)
 			return
 		}
-		_, _ = w.Write([]byte(h.script))
+		if _, err := w.Write([]byte(h.script)); err != nil {
+			t.Error(err)
+		}
 	})
 	h.server = httptest.NewServer(mux)
 	t.Cleanup(h.server.Close)
 	return h
 }
 
-func (h *upgradeHarness) env(currentVersion string) UpgradeEnv {
+func (h *upgradeHarness) env() UpgradeEnv {
 	return UpgradeEnv{
 		ReleasesAPIURL: h.server.URL,
 		ScriptURL:      h.server.URL + "/install.sh",
 		Executable:     func() (string, error) { return h.exe, nil },
-		Version:        currentVersion,
+		Version:        h.version,
 	}
 }
 
 // run executes `mf <args>` through the root command and returns stdout and
 // stderr separately.
-func (h *upgradeHarness) run(currentVersion string, args ...string) (stdout, stderr string, err error) {
+func (h *upgradeHarness) run(args ...string) (stdout, stderr string, err error) {
 	h.t.Helper()
-	root := NewRootCmd(registry.New(registry.Env{PluginDir: h.t.TempDir()}), WithUpgradeEnv(h.env(currentVersion)))
+	root := NewRootCmd(registry.New(registry.Env{PluginDir: h.t.TempDir()}), WithUpgradeEnv(h.env()))
 	var out, errOut bytes.Buffer
 	root.SetOut(&out)
 	root.SetErr(&errOut)
@@ -107,7 +110,7 @@ func (h *upgradeHarness) run(currentVersion string, args ...string) (stdout, std
 func TestUpgradeWithYesRunsInstallScript(t *testing.T) {
 	h := newUpgradeHarness(t, "v0.2.0")
 
-	stdout, stderr, err := h.run("0.1.0", "upgrade", "--yes")
+	stdout, stderr, err := h.run("upgrade", "--yes")
 	if err != nil {
 		t.Fatalf("mf upgrade --yes: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
 	}
@@ -128,5 +131,92 @@ func TestUpgradeWithYesRunsInstallScript(t *testing.T) {
 	}
 	if !strings.Contains(string(data), "mf version 0.2.0") {
 		t.Errorf("installed mf = %q; want the binary the script wrote", data)
+	}
+}
+
+func TestUpgradeUpToDateDownloadsNothing(t *testing.T) {
+	h := newUpgradeHarness(t, "v0.1.0")
+
+	stdout, stderr, err := h.run("upgrade", "--yes")
+	if err != nil {
+		t.Fatalf("mf upgrade --yes: %v\nstderr:\n%s", err, stderr)
+	}
+	if !strings.Contains(stdout, "up to date") {
+		t.Errorf("stdout = %q; want it to say up to date", stdout)
+	}
+	if n := h.scriptHits.Load(); n != 0 {
+		t.Errorf("install.sh was requested %d times; want none", n)
+	}
+	if strings.Contains(stdout, "upgrade complete") {
+		t.Errorf("stdout = %q; want no upgrade", stdout)
+	}
+}
+
+func TestUpgradeFailsWhenInstallScriptFails(t *testing.T) {
+	h := newUpgradeHarness(t, "v0.2.0")
+	h.script = "echo 'install.sh: boom' >&2\nexit 3\n"
+
+	stdout, stderr, err := h.run("upgrade", "--yes")
+	if err == nil {
+		t.Fatalf("mf upgrade --yes succeeded; want an error\nstdout:\n%s", stdout)
+	}
+	if !strings.Contains(stderr, "install.sh: boom") {
+		t.Errorf("stderr = %q; want the script's stderr passed through", stderr)
+	}
+	if strings.Contains(stdout, "upgrade complete") {
+		t.Errorf("stdout = %q; want no success line", stdout)
+	}
+}
+
+func TestUpgradeFailsWhenNewBinaryReportsWrongVersion(t *testing.T) {
+	h := newUpgradeHarness(t, "v0.2.0")
+	h.script = fakeInstallScript("v0.2.0", h.installDir, "0.1.9")
+
+	stdout, _, err := h.run("upgrade", "--yes")
+	if err == nil || !strings.Contains(err.Error(), "v0.2.0") {
+		t.Fatalf("mf upgrade --yes error = %v; want a verification failure naming v0.2.0\nstdout:\n%s", err, stdout)
+	}
+	if strings.Contains(stdout, "upgrade complete") {
+		t.Errorf("stdout = %q; want no success line", stdout)
+	}
+}
+
+func TestUpgradeRefusesPlaintextRedirectForScript(t *testing.T) {
+	h := newUpgradeHarness(t, "v0.2.0")
+	h.scriptHandler = func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://mf-upgrade.invalid/install.sh", http.StatusFound)
+	}
+
+	stdout, _, err := h.run("upgrade", "--yes")
+	if err == nil || !strings.Contains(err.Error(), "plaintext") {
+		t.Fatalf("mf upgrade --yes error = %v; want the plaintext redirect refused\nstdout:\n%s", err, stdout)
+	}
+	data, readErr := os.ReadFile(h.exe)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if !strings.Contains(string(data), "0.1.0 (old)") {
+		t.Errorf("installed mf changed to %q; want it untouched", data)
+	}
+}
+
+func TestUpgradeHelp(t *testing.T) {
+	h := newUpgradeHarness(t, "v0.2.0")
+
+	rootHelp, _, err := h.run("--help")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rootHelp, "upgrade ") {
+		t.Errorf("mf --help does not list upgrade:\n%s", rootHelp)
+	}
+	help, _, err := h.run("upgrade", "--help")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"install.sh", "~/.local/bin", "--yes", "mf plugin upgrade"} {
+		if !strings.Contains(help, want) {
+			t.Errorf("mf upgrade --help lacks %q:\n%s", want, help)
+		}
 	}
 }
