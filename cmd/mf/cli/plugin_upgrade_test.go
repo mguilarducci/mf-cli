@@ -194,3 +194,55 @@ func TestPluginUpgradeMovesToLatestTag(t *testing.T) {
 		}
 	}
 }
+
+func TestPluginUpgradeUpToDateDownloadsNothing(t *testing.T) {
+	f := newUpgradeFixture(t)
+	f.release(t, "v0.1.0", "one", false)
+	f.install(t)
+	before := f.rel.downloads.Load()
+
+	out, errOut, err := runMFSplit(t, f.reg, "plugin", "upgrade", "hello")
+	if err != nil {
+		t.Fatalf("upgrade: %v\nstdout: %s\nstderr: %s", err, out, errOut)
+	}
+	if !strings.Contains(out, "up to date") {
+		t.Errorf("stdout = %q; want up to date", out)
+	}
+	if got := f.rel.downloads.Load() - before; got != 0 {
+		t.Errorf("release server served %d asset request(s); want none", got)
+	}
+	if got := f.listedTag(t); got != "v0.1.0" {
+		t.Errorf("plugin list VERSION = %q; want v0.1.0", got)
+	}
+}
+
+func TestPluginUpgradeUnknownNameErrors(t *testing.T) {
+	f := newUpgradeFixture(t)
+	f.release(t, "v0.1.0", "one", false)
+	f.install(t)
+
+	_, _, err := runMFSplit(t, f.reg, "plugin", "upgrade", "nope")
+	if err == nil || !strings.Contains(err.Error(), `"nope" is not installed`) {
+		t.Errorf("upgrade nope err = %v; want not installed", err)
+	}
+}
+
+func TestPluginUpgradeChecksumMismatchKeepsPreviousVersion(t *testing.T) {
+	f := newUpgradeFixture(t)
+	f.release(t, "v0.1.0", "one", false)
+	f.install(t)
+	f.release(t, "v0.2.0", "two", true)
+
+	_, _, err := runMFSplit(t, f.reg, "plugin", "upgrade", "hello")
+	if err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+		t.Fatalf("upgrade err = %v; want checksum mismatch", err)
+	}
+	if got := f.listedTag(t); got != "v0.1.0" {
+		t.Errorf("plugin list VERSION = %q; want v0.1.0 kept", got)
+	}
+	if runtime.GOOS != windowsGOOS {
+		if got := f.runHello(t); got != "one" {
+			t.Errorf("kept hello prints %q; want one", got)
+		}
+	}
+}
