@@ -243,7 +243,7 @@ func TestUpgradePromptAcceptedWithEnter(t *testing.T) {
 		t.Fatalf("mf upgrade: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
 	}
 	command := "curl -fsSL " + h.server.URL + "/install.sh | bash -s -- --version v0.2.0 --dir " + h.installDir
-	prompt := "Upgrade mf 0.1.0 → v0.2.0? [Y/n] "
+	prompt := "Upgrade mf v0.1.0 → v0.2.0? [Y/n] "
 	for _, want := range []string{command, prompt, "mf upgrade complete: v0.2.0 installed to " + h.exe} {
 		if !strings.Contains(stdout, want) {
 			t.Errorf("stdout lacks %q:\n%s", want, stdout)

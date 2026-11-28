@@ -15,7 +15,6 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
-	"golang.org/x/term"
 
 	"github.com/mguilarducci/mf-cli/cmd/mf/cli/versioninfo"
 )
@@ -53,7 +52,7 @@ func DefaultUpgradeEnv() UpgradeEnv {
 		ScriptURL:      installScriptURL,
 		Executable:     resolvedExecutable,
 		Version:        versioninfo.Version,
-		IsTerminal:     func() bool { return term.IsTerminal(int(os.Stdin.Fd())) },
+		IsTerminal:     stdinIsTerminal,
 	}
 }
 
@@ -82,9 +81,9 @@ and runs it with the release tag and the directory of the running mf, then
 checks that the new binary reports that release.
 
 Before installing, it shows the equivalent shell command and asks
-"Upgrade mf <from> → <to>? [Y/n]". Press Enter or answer y to upgrade; any
-other answer cancels. When stdin is not a terminal, pass --yes (-y) to upgrade
-without asking.
+"Upgrade mf <from> → <to>? [Y/n]". Press Enter or answer y or yes to
+upgrade; any other answer cancels. When stdin is not a terminal, pass --yes
+(-y) to upgrade without asking.
 
 Plugins are upgraded separately, with mf plugin upgrade.`,
 		Args: cobra.NoArgs,
@@ -156,7 +155,7 @@ func confirmUpgrade(cmd *cobra.Command, env UpgradeEnv, tag, dir string) (bool, 
 	}
 	out := cmd.OutOrStdout()
 	fmt.Fprintf(out, "This runs: curl -fsSL %s | bash -s -- --version %s --dir %s\n", env.ScriptURL, tag, dir)
-	fmt.Fprintf(out, "Upgrade mf %s → %s? [Y/n] ", env.Version, tag)
+	fmt.Fprintf(out, "Upgrade mf %s → %s? [Y/n] ", displayVersion(env.Version), tag)
 	answer, err := bufio.NewReader(cmd.InOrStdin()).ReadString('\n')
 	if errors.Is(err, io.EOF) && answer == "" {
 		// Ctrl-D, or stdin closed: no answer is not a yes.
@@ -216,6 +215,12 @@ func latestReleaseTag(ctx context.Context, apiURL string) (string, error) {
 		return "", errors.New("the GitHub API response named no release tag")
 	}
 	return release.TagName, nil
+}
+
+// displayVersion renders a version in tag form ("v0.1.0"), whether or not it
+// has the leading "v" that `mf --version` leaves out.
+func displayVersion(version string) string {
+	return "v" + strings.TrimPrefix(version, "v")
 }
 
 // sameVersion compares versions with or without a leading "v".
