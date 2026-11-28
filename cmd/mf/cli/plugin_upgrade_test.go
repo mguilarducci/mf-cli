@@ -192,3 +192,50 @@ func TestPluginUpgradeHelp(t *testing.T) {
 		}
 	}
 }
+
+func TestPluginUpgradeNeverReinstallsOrDowngrades(t *testing.T) {
+	t.Run("newest tag has no asset for this platform", func(t *testing.T) {
+		f := newUpgradeFixture(t)
+		f.release(t, "v0.0.9", "old", false)
+		f.release(t, "v0.1.0", "one", false)
+		f.install(t)
+		git(t, f.repoDir, "tag", "v0.2.0") // tagged, but no release published yet
+		before := f.rel.downloads.Load()
+
+		out, _, err := runMFSplit(t, f.reg, "plugin", "upgrade", "hello")
+		if err == nil || !strings.Contains(err.Error(), "no matching release asset") {
+			t.Errorf("upgrade with no asset for v0.2.0 = %v (stdout %q); want no matching release asset", err, out)
+		}
+		if strings.Contains(out, "→") {
+			t.Errorf("stdout = %q; want no upgrade reported", out)
+		}
+		if got := f.rel.downloads.Load() - before; got != 0 {
+			t.Errorf("release server served %d asset request(s); want none", got)
+		}
+		if got := f.listedTag(t); got != "v0.1.0" {
+			t.Errorf("plugin list VERSION = %q; want v0.1.0 kept", got)
+		}
+	})
+	t.Run("installed tag is newer than every remote tag", func(t *testing.T) {
+		f := newUpgradeFixture(t)
+		f.release(t, "v0.1.0", "one", false)
+		f.release(t, "v0.2.0", "two", false)
+		f.install(t)
+		git(t, f.repoDir, "tag", "-d", "v0.2.0")
+		before := f.rel.downloads.Load()
+
+		out, errOut, err := runMFSplit(t, f.reg, "plugin", "upgrade", "hello")
+		if err != nil {
+			t.Fatalf("upgrade: %v\nstdout: %s\nstderr: %s", err, out, errOut)
+		}
+		if !strings.Contains(out, "hello v0.2.0 up to date") {
+			t.Errorf("stdout = %q; want up to date", out)
+		}
+		if got := f.rel.downloads.Load() - before; got != 0 {
+			t.Errorf("release server served %d asset request(s); want none", got)
+		}
+		if got := f.listedTag(t); got != "v0.2.0" {
+			t.Errorf("plugin list VERSION = %q; want v0.2.0 kept", got)
+		}
+	})
+}
