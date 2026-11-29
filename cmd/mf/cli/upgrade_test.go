@@ -378,15 +378,37 @@ func TestUpgradeIgnoresRelativeMFInstallDir(t *testing.T) {
 	h.assertNoScript()
 }
 
+// TestUpgradeRefusesWindows does not use upgradeHarness, which skips on a
+// Windows host: the refusal needs neither bash nor an installed mf, so it
+// runs on every host.
 func TestUpgradeRefusesWindows(t *testing.T) {
-	h := newUpgradeHarness(t, "v0.2.0")
-	h.goos = "windows"
-
-	stdout, _, err := h.run("upgrade", "--yes")
-	if err == nil || !strings.Contains(err.Error(), "https://github.com/mguilarducci/mf-cli/releases") {
-		t.Fatalf("mf upgrade --yes error = %v; want a refusal naming the releases page\nstdout:\n%s", err, stdout)
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+	}))
+	t.Cleanup(server.Close)
+	env := UpgradeEnv{
+		ReleasesAPIURL: server.URL,
+		ScriptURL:      server.URL + "/install.sh",
+		Executable:     func() (string, error) { return filepath.Join(t.TempDir(), "mf"), nil },
+		Version:        "0.1.0",
+		GOOS:           "windows",
+		IsTerminal:     func() bool { return false },
 	}
-	h.assertNoScript()
+	root := NewRootCmd(registry.New(registry.Env{PluginDir: t.TempDir()}), WithUpgradeEnv(env))
+	var out bytes.Buffer
+	root.SetOut(&out)
+	root.SetErr(io.Discard)
+	root.SetArgs([]string{"upgrade", "--yes"})
+
+	err := root.Execute()
+	want := "mf upgrade does not support Windows; download the latest release from https://github.com/mguilarducci/mf-cli/releases"
+	if err == nil || err.Error() != want {
+		t.Fatalf("mf upgrade --yes error = %v; want %q\nstdout:\n%s", err, want, out.String())
+	}
+	if n := requests.Load(); n != 0 {
+		t.Errorf("mf upgrade made %d HTTP requests; want none", n)
+	}
 }
 
 func TestUpgradeReinstallsDevBuild(t *testing.T) {
