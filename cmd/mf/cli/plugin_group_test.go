@@ -15,13 +15,21 @@ import (
 // runMF runs the mf command tree against reg and returns its stderr+stdout.
 func runMF(t *testing.T, reg *registry.Registry, args ...string) (string, error) {
 	t.Helper()
+	stdout, stderr, err := runMFSplit(t, reg, args...)
+	return stderr + stdout, err
+}
+
+// runMFSplit runs the mf command tree against reg and returns stdout and
+// stderr separately.
+func runMFSplit(t *testing.T, reg *registry.Registry, args ...string) (stdout, stderr string, err error) {
+	t.Helper()
 	root := NewRootCmd(reg)
-	var out bytes.Buffer
+	var out, errOut bytes.Buffer
 	root.SetOut(&out)
-	root.SetErr(&out)
+	root.SetErr(&errOut)
 	root.SetArgs(args)
-	err := root.Execute()
-	return out.String(), err
+	err = root.Execute()
+	return out.String(), errOut.String(), err
 }
 
 func TestPluginInstallAndRemoveUseRegistry(t *testing.T) {

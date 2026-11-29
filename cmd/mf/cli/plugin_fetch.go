@@ -229,7 +229,7 @@ func downloadPluginAsset(ctx context.Context, meta *PluginMetadata, repoURL, nam
 			return fa, nil
 		}
 		_ = os.Remove(fa.Path)
-		return nil, fmt.Errorf("%w: %s %s publishes %s but no %s; ask the author to publish checksums, or install with --allow-unverified",
+		return nil, fmt.Errorf("%w: %s %s publishes %s but no %s; ask the author to publish checksums, or pass --allow-unverified",
 			errUnverifiedAsset, name, tag, asset, checksumsFileName)
 	}
 	return nil, fmt.Errorf("%w for %s/%s at %s %s", errAssetNotFound, runtime.GOOS, runtime.GOARCH, redactURL(repoURL), tag)

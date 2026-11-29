@@ -12,10 +12,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -207,35 +209,59 @@ func tarGz(t *testing.T, name string, body []byte) []byte {
 	return buf.Bytes()
 }
 
-// release is a served release and what has been asked of it.
+// release is a release server and what has been asked of it. It serves
+// checksums.txt plus this platform's archive of one plugin, either for any
+// tag or per tag at <url>/<tag>/<file>.
 type release struct {
+	t         *testing.T
+	name      string
 	srv       *httptest.Server
-	downloads atomic.Int32 // asset requests served
+	downloads atomic.Int32 // asset requests served, any tag
 	broken    atomic.Bool  // when set, every request fails
+
+	mu    sync.Mutex
+	byTag map[string]servedArchive // "" serves every tag without its own entry
 }
 
-// releaseServer serves one release: checksums.txt plus this platform's archive.
-func releaseServer(t *testing.T, name string, binary []byte, corruptChecksum bool) *release {
+type servedArchive struct {
+	archive     []byte
+	digest      string
+	noChecksums bool // no checksums file: the release is unverified
+}
+
+func (r *release) asset() string {
+	return fmt.Sprintf("mf-%s_%s_%s.tar.gz", r.name, runtime.GOOS, runtime.GOARCH)
+}
+
+// newRelease starts a release server for the plugin name with nothing published.
+func newRelease(t *testing.T, name string) *release {
 	t.Helper()
-	asset := fmt.Sprintf("mf-%s_%s_%s.tar.gz", name, runtime.GOOS, runtime.GOARCH)
-	archive := tarGz(t, registry.New(registry.Env{GOOS: runtime.GOOS}).ExecutableName(name), binary)
-	sum := sha256.Sum256(archive)
-	digest := hex.EncodeToString(sum[:])
-	if corruptChecksum {
-		digest = strings.Repeat("0", 64)
-	}
-	rel := &release{}
+	rel := &release{t: t, name: name, byTag: map[string]servedArchive{}}
 	rel.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if rel.broken.Load() {
 			http.Error(w, "release unavailable", http.StatusInternalServerError)
 			return
 		}
-		switch filepath.Base(r.URL.Path) {
+		rel.mu.Lock()
+		served, ok := rel.byTag[path.Base(path.Dir(r.URL.Path))]
+		if !ok {
+			served, ok = rel.byTag[""]
+		}
+		rel.mu.Unlock()
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		switch path.Base(r.URL.Path) {
 		case checksumsFileName:
-			fmt.Fprintf(w, "%s  %s\n", digest, asset)
-		case asset:
+			if served.noChecksums {
+				http.NotFound(w, r)
+				return
+			}
+			fmt.Fprintf(w, "%s  %s\n", served.digest, rel.asset())
+		case rel.asset():
 			rel.downloads.Add(1)
-			if _, err := w.Write(archive); err != nil {
+			if _, err := w.Write(served.archive); err != nil {
 				t.Errorf("serve asset: %v", err)
 			}
 		default:
@@ -246,6 +272,35 @@ func releaseServer(t *testing.T, name string, binary []byte, corruptChecksum boo
 	return rel
 }
 
+// publish serves binary at tag ("" for every tag). corruptChecksum publishes
+// a checksum that does not match the archive; noChecksums publishes no
+// checksums file, so the release is unverified.
+func (r *release) publish(tag string, binary []byte, corruptChecksum, noChecksums bool) {
+	r.t.Helper()
+	archive := tarGz(r.t, registry.New(registry.Env{GOOS: runtime.GOOS}).ExecutableName(r.name), binary)
+	sum := sha256.Sum256(archive)
+	digest := hex.EncodeToString(sum[:])
+	if corruptChecksum {
+		digest = strings.Repeat("0", 64)
+	}
+	r.mu.Lock()
+	r.byTag[tag] = servedArchive{archive: archive, digest: digest, noChecksums: noChecksums}
+	r.mu.Unlock()
+}
+
+// metadata is the mf-plugin.yml that points the plugin's downloads here.
+func (r *release) metadata() string {
+	return "name: " + r.name + "\ndescription: Says hello\ndownload_url: " + r.srv.URL + "/{tag}/{asset}\n"
+}
+
+// releaseServer serves one release of name, for any tag.
+func releaseServer(t *testing.T, name string, binary []byte, corruptChecksum bool) *release {
+	t.Helper()
+	rel := newRelease(t, name)
+	rel.publish("", binary, corruptChecksum, false)
+	return rel
+}
+
 // setupRemote serves a release of hello and returns its repository and a
 // registry, rooted at a temp dir, to install it into.
 func setupRemote(t *testing.T, corrupt bool) (reg *registry.Registry, repoURL string, rel *release) {
@@ -253,9 +308,7 @@ func setupRemote(t *testing.T, corrupt bool) (reg *registry.Registry, repoURL st
 	t.Setenv("MF_PLUGIN_ALLOW_FILE_REMOTES", "1")
 	reg = registry.New(registry.Env{PluginDir: t.TempDir(), GOOS: runtime.GOOS})
 	rel = releaseServer(t, "hello", []byte("#!/bin/sh\necho hello\n"), corrupt)
-	return reg, gitRepo(t, map[string]string{
-		pluginMetadataFileName: "name: hello\ndescription: Says hello\ndownload_url: " + rel.srv.URL + "/{tag}/{asset}\n",
-	}, "v0.9.0", "v1.0.0", "v1.1.0-rc.1"), rel
+	return reg, gitRepo(t, map[string]string{pluginMetadataFileName: rel.metadata()}, "v0.9.0", "v1.0.0", "v1.1.0-rc.1"), rel
 }
 
 func TestInstallFromRepoEndToEnd(t *testing.T) {
