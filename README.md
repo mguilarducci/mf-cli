@@ -32,14 +32,20 @@ others. The exit code is non-zero if any plugin failed.
 
 A plugin already on the latest tag reports `up to date` and downloads
 nothing. The new release is verified against its `checksums.txt` and swapped
-in atomically, so a failed upgrade leaves the previous version installed.
+in atomically, so an upgrade that fails before the new package is swapped in
+(a failed download or checksum check, for example) leaves the previous
+version installed.
 There is no confirmation prompt: the repository is the one accepted at
 install. A new release without checksums is refused unless you pass
 `--allow-unverified` on that run; an earlier unverified install does not
 carry the permission forward.
 
 Plugins installed with `--pin` are skipped and reported as pinned at their
-tag; run `mf plugin install <name> --force` to unpin. Plugins installed from
+tag. Name a pinned plugin (`mf plugin upgrade digisac`) to see the
+`mf plugin install <source> --force` command that unpins it; the source
+points at the repository the plugin was installed from (`digisac` for the
+default owner, `owner/name` for other GitHub repositories, the full URL
+otherwise). Plugins installed from
 a local path are not upgraded: a bare run skips them silently, and naming one
 is an error (rebuild it instead). Progress goes to stderr and results to
 stdout.

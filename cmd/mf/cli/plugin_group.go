@@ -109,6 +109,26 @@ func conventionRepoURL(owner, name string) string {
 	return pluginForgeURL + "/" + owner + "/" + registry.BinaryPrefix + name
 }
 
+// installSourceFor is the shortest install source that parseInstallSource
+// resolves back to repoURL for the plugin name: the bare name for the
+// default owner, owner/name for other GitHub repositories, and the URL
+// otherwise (credentials redacted).
+func installSourceFor(repoURL, name string) string {
+	want := normalizeRepoURL(repoURL)
+	candidates := []string{name}
+	if path, ok := strings.CutPrefix(want, pluginForgeURL+"/"); ok {
+		owner, _, _ := strings.Cut(path, "/")
+		candidates = append(candidates, owner+"/"+name)
+	}
+	for _, c := range candidates {
+		if src, err := parseInstallSource(c); err == nil && src.Kind == installFromRepo &&
+			src.Name == name && normalizeRepoURL(src.Ref) == want {
+			return c
+		}
+	}
+	return redactURL(repoURL)
+}
+
 // trustedRepo reports whether repoURL belongs to the default owner, whose
 // plugins install without a confirmation prompt.
 func trustedRepo(repoURL string) bool {

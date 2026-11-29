@@ -208,7 +208,7 @@ func TestPluginUpgradeHelp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"installed from a repository", "local path", "PATH", "--pin", "--allow-unverified"} {
+	for _, want := range []string{"installed from a repository", "local path", "PATH", "--pin", "--allow-unverified", "install <source> --force", "fails before the new package"} {
 		if !strings.Contains(help, want) {
 			t.Errorf("mf plugin upgrade --help lacks %q:\n%s", want, help)
 		}
@@ -423,7 +423,7 @@ func TestPluginUpgradeNamedPinnedIsSkipped(t *testing.T) {
 	if !strings.Contains(out, "hello pinned at v0.1.0, skipped") {
 		t.Errorf("stdout = %q; want pinned at v0.1.0, skipped", out)
 	}
-	if !strings.Contains(out, "mf plugin install hello --force") {
+	if !strings.Contains(out, "mf plugin install "+f.repoURL+" --force") {
 		t.Errorf("stdout = %q; want how to unpin", out)
 	}
 	if got := f.rel.downloads.Load() - before; got != 0 {
@@ -521,5 +521,77 @@ func TestPluginUpgradeBarePinnedIsSkippedWithoutHint(t *testing.T) {
 	}
 	if got := pinned.listedTag(t); got != "v0.1.0" {
 		t.Errorf("pinned VERSION = %q; want v0.1.0", got)
+	}
+}
+
+// serveAs makes git fetch f's repository when asked for forgeURL, so a
+// test can install the plugin from a GitHub source without the network.
+func (f *upgradeFixture) serveAs(t *testing.T, forgeURL string) {
+	t.Helper()
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "url."+f.repoURL+".insteadOf")
+	t.Setenv("GIT_CONFIG_VALUE_0", forgeURL)
+}
+
+// unpinHint is the unpin command a named, pinned upgrade suggests.
+func unpinHint(t *testing.T, out string) []string {
+	t.Helper()
+	_, rest, ok := strings.Cut(out, "; run '")
+	hint, _, ok2 := strings.Cut(rest, "' to unpin")
+	if !ok || !ok2 {
+		t.Fatalf("stdout = %q; want an unpin hint", out)
+	}
+	return strings.Fields(hint)
+}
+
+// TestPluginUpgradePinnedHintReinstallsFromRecordedRepository checks that
+// the unpin hint names the shortest source that resolves back to the
+// repository the plugin was installed from, and that running it unpins.
+func TestPluginUpgradePinnedHintReinstallsFromRecordedRepository(t *testing.T) {
+	cases := []struct {
+		name     string
+		forgeURL string // "" installs from the fixture's file:// URL
+		source   string // the install source; "" is the fixture's URL
+		wantHint string // "" is "mf plugin install <file URL> --force"
+	}{
+		{"default owner", "https://github.com/" + defaultPluginOwner + "/mf-hello", "hello", "mf plugin install hello --force"},
+		{"other GitHub owner", "https://github.com/someone/mf-hello", "someone/hello", "mf plugin install someone/hello --force"},
+		{"other repository", "", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newUpgradeFixture(t)
+			source, wantHint := tc.source, tc.wantHint
+			if tc.forgeURL != "" {
+				f.serveAs(t, tc.forgeURL)
+			} else {
+				source, wantHint = f.repoURL, "mf plugin install "+f.repoURL+" --force"
+			}
+			f.release(t, "v0.1.0", "one", false)
+			if out, errOut, err := runMFSplit(t, f.reg, "plugin", "install", source, "--yes", "--pin", "v0.1.0"); err != nil {
+				t.Fatalf("install --pin: %v\nstdout: %s\nstderr: %s", err, out, errOut)
+			}
+			f.release(t, "v0.2.0", "two", false)
+
+			out, errOut, err := runMFSplit(t, f.reg, "plugin", "upgrade", "hello")
+			if err != nil {
+				t.Fatalf("upgrade: %v\nstdout: %s\nstderr: %s", err, out, errOut)
+			}
+			hint := unpinHint(t, out)
+			if got := strings.Join(hint, " "); got != wantHint {
+				t.Fatalf("unpin hint = %q; want %q", got, wantHint)
+			}
+
+			// Run the hint (--yes: the test is not interactive).
+			if out, errOut, err := runMFSplit(t, f.reg, append(hint[1:], "--yes")...); err != nil {
+				t.Fatalf("%s: %v\nstdout: %s\nstderr: %s", wantHint, err, out, errOut)
+			}
+			if got := f.listedTag(t); got != "v0.2.0" {
+				t.Errorf("plugin list VERSION = %q; want v0.2.0 after unpinning", got)
+			}
+			if got := f.runPlugin(t); got != "two" {
+				t.Errorf("plugin output = %q; want two", got)
+			}
+		})
 	}
 }
