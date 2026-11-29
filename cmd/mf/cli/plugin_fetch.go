@@ -59,7 +59,7 @@ func requireSecureAssetURL(rawURL string) error {
 		}
 		return fmt.Errorf("refusing to download %s over plaintext HTTP", redactURL(rawURL))
 	default:
-		return fmt.Errorf("plugin downloads must use https; %q has scheme %q", redactURL(rawURL), u.Scheme)
+		return fmt.Errorf("downloads must use https; %q has scheme %q", redactURL(rawURL), u.Scheme)
 	}
 }
 
@@ -251,6 +251,11 @@ func httpGet(ctx context.Context, rawURL string) (*http.Response, error) {
 }
 
 func httpGetSmall(ctx context.Context, rawURL string) ([]byte, error) {
+	return httpGetLimited(ctx, rawURL, maxChecksumsSize)
+}
+
+// httpGetLimited reads a 200 response body of at most maxSize bytes.
+func httpGetLimited(ctx context.Context, rawURL string, maxSize int) ([]byte, error) {
 	resp, err := httpGet(ctx, rawURL)
 	if err != nil {
 		return nil, err
@@ -259,12 +264,12 @@ func httpGetSmall(ctx context.Context, rawURL string) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("GET %s: %s", redactURL(rawURL), resp.Status)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxChecksumsSize+1))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxSize)+1))
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", redactURL(rawURL), err)
 	}
-	if len(data) > maxChecksumsSize {
-		return nil, fmt.Errorf("%s is larger than %d bytes", redactURL(rawURL), maxChecksumsSize)
+	if len(data) > maxSize {
+		return nil, fmt.Errorf("%s is larger than %d bytes", redactURL(rawURL), maxSize)
 	}
 	return data, nil
 }
