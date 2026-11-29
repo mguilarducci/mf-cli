@@ -537,3 +537,28 @@ func TestUpgradeYesFlagsSkipPrompt(t *testing.T) {
 		})
 	}
 }
+
+func TestUpgradePromptShellQuotesTheShownCommand(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dir := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
+	h := newUpgradeHarnessIn(t, "v0.2.0", filepath.Join(dir, "Jane Doe's bin"))
+	t.Setenv("MF_INSTALL_DIR", h.installDir)
+	h.terminal = true
+	h.stdin = "\n"
+
+	stdout, stderr, err := h.run("upgrade")
+	if err != nil {
+		t.Fatalf("mf upgrade: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	quotedDir := "'" + dir + "/Jane Doe'\\''s bin'"
+	command := "This runs: curl -fsSL " + h.server.URL + "/install.sh | bash -s -- --version v0.2.0 --dir " + quotedDir + "\n"
+	if !strings.Contains(stdout, command) {
+		t.Errorf("stdout lacks %q:\n%s", command, stdout)
+	}
+	if !strings.Contains(stdout, "mf upgrade complete: v0.2.0 installed to "+h.exe) {
+		t.Errorf("stdout = %q; want the upgrade to complete in the quoted directory", stdout)
+	}
+}

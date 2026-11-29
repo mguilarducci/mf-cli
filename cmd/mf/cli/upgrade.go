@@ -172,7 +172,8 @@ func confirmUpgrade(cmd *cobra.Command, env UpgradeEnv, tag, dir string) (bool, 
 		return false, errors.New("stdin is not a terminal, so mf upgrade cannot ask for confirmation; re-run with --yes")
 	}
 	out := cmd.OutOrStdout()
-	fmt.Fprintf(out, "This runs: curl -fsSL %s | bash -s -- --version %s --dir %s\n", env.ScriptURL, tag, dir)
+	fmt.Fprintf(out, "This runs: curl -fsSL %s | bash -s -- --version %s --dir %s\n",
+		shellQuote(env.ScriptURL), shellQuote(tag), shellQuote(dir))
 	fmt.Fprintf(out, "Upgrade mf %s → %s? [Y/n] ", displayVersion(env.Version), tag)
 	answer, err := bufio.NewReader(cmd.InOrStdin()).ReadString('\n')
 	if errors.Is(err, io.EOF) && answer == "" {
@@ -188,6 +189,17 @@ func confirmUpgrade(cmd *cobra.Command, env UpgradeEnv, tag, dir string) (bool, 
 		return true, nil
 	}
 	return false, nil
+}
+
+// shellQuote renders s as one POSIX shell word, so the command confirmUpgrade
+// shows passes the same arguments mf upgrade does. A word made only of
+// characters the shell never treats specially is left as it is; anything
+// else is single-quoted, with each ' written as '\''.
+func shellQuote(s string) string {
+	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@%+=:,./_-") == "" {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // installShDir returns the directory of exe when it is an install.sh
