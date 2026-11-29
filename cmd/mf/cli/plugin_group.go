@@ -27,12 +27,12 @@ func newPluginGroupCmd(reg *registry.Registry) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "plugin",
 		Aliases: []string{"plugins"},
-		Short:   "Manage mf plugins (install, list, remove)",
+		Short:   "Manage mf plugins (install, list, upgrade, remove)",
 		Long: `A plugin is any executable named mf-<name>. Put it on PATH, or install it
 with 'mf plugin install', and run it as 'mf <name>'.`,
 		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
-	cmd.AddCommand(newPluginInstallCmd(reg), newPluginListCmd(reg), newPluginRemoveCmd(reg))
+	cmd.AddCommand(newPluginInstallCmd(reg), newPluginListCmd(reg), newPluginUpgradeCmd(reg), newPluginRemoveCmd(reg))
 	return cmd
 }
 
@@ -107,6 +107,26 @@ func parseInstallSource(arg string) (installSource, error) {
 
 func conventionRepoURL(owner, name string) string {
 	return pluginForgeURL + "/" + owner + "/" + registry.BinaryPrefix + name
+}
+
+// installSourceFor is the shortest install source that parseInstallSource
+// resolves back to repoURL for the plugin name: the bare name for the
+// default owner, owner/name for other GitHub repositories, and the URL
+// otherwise (credentials redacted).
+func installSourceFor(repoURL, name string) string {
+	want := normalizeRepoURL(repoURL)
+	candidates := []string{name}
+	if path, ok := strings.CutPrefix(want, pluginForgeURL+"/"); ok {
+		owner, _, _ := strings.Cut(path, "/")
+		candidates = append(candidates, owner+"/"+name)
+	}
+	for _, c := range candidates {
+		if src, err := parseInstallSource(c); err == nil && src.Kind == installFromRepo &&
+			src.Name == name && normalizeRepoURL(src.Ref) == want {
+			return c
+		}
+	}
+	return redactURL(repoURL)
 }
 
 // trustedRepo reports whether repoURL belongs to the default owner, whose

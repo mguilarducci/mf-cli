@@ -34,19 +34,34 @@ func InstallPluginFromRepo(ctx context.Context, reg *registry.Registry, repoURL,
 	repoURL = strings.TrimRight(repoURL, "/")
 	tags := []string{opts.Pin}
 	if opts.Pin == "" {
-		step(opts.Progress, "Finding latest release of %s", redactURL(repoURL))
 		var err error
-		tags, err = listRemoteSemverTags(ctx, repoURL)
-		if err != nil {
+		if tags, err = latestTags(ctx, repoURL, opts.Progress); err != nil {
 			return nil, err
 		}
-		if len(tags) == 0 {
-			return nil, fmt.Errorf("%s has no stable semver tags; pass --pin <tag> to install a prerelease or non-semver tag", redactURL(repoURL))
-		}
-		if len(tags) > maxTagFallbacks {
-			tags = tags[:maxTagFallbacks]
-		}
 	}
+	return installFirstTag(ctx, reg, repoURL, expectedName, tags, opts)
+}
+
+// latestTags returns the newest stable semver tags of repoURL, newest
+// first: the newest, then up to maxTagFallbacks-1 older ones to fall back to.
+func latestTags(ctx context.Context, repoURL string, progress io.Writer) ([]string, error) {
+	step(progress, "Finding latest release of %s", redactURL(repoURL))
+	tags, err := listRemoteSemverTags(ctx, repoURL)
+	if err != nil {
+		return nil, err
+	}
+	if len(tags) == 0 {
+		return nil, fmt.Errorf("%s has no stable semver tags; pass --pin <tag> to install a prerelease or non-semver tag", redactURL(repoURL))
+	}
+	if len(tags) > maxTagFallbacks {
+		tags = tags[:maxTagFallbacks]
+	}
+	return tags, nil
+}
+
+// installFirstTag installs the first of tags that has an asset for this
+// platform.
+func installFirstTag(ctx context.Context, reg *registry.Registry, repoURL, expectedName string, tags []string, opts RemoteInstallOptions) (*registry.Manifest, error) {
 	var lastErr error
 	for _, tag := range tags {
 		m, err := installRepoAtTag(ctx, reg, repoURL, expectedName, tag, opts)
