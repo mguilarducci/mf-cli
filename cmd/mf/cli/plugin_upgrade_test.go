@@ -592,8 +592,13 @@ func TestPluginUpgradePinnedHintReinstallsFromRecordedRepository(t *testing.T) {
 			if got := f.listedTag(t); got != "v0.2.0" {
 				t.Errorf("plugin list VERSION = %q; want v0.2.0 after unpinning", got)
 			}
-			if got := f.runPlugin(t); got != "two" {
-				t.Errorf("plugin output = %q; want two", got)
+			if out, errOut, err := runMFSplit(t, f.reg, "plugin", "upgrade", "hello"); err != nil || !strings.Contains(out, "hello v0.2.0 up to date") {
+				t.Errorf("upgrade after unpinning: err %v\nstdout: %s\nstderr: %s\nwant hello v0.2.0 up to date (no longer pinned)", err, out, errOut)
+			}
+			if runtime.GOOS != windowsGOOS {
+				if got := f.runPlugin(t); got != "two" {
+					t.Errorf("plugin output = %q; want two", got)
+				}
 			}
 		})
 	}
