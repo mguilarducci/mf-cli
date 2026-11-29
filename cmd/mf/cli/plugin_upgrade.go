@@ -28,16 +28,18 @@ is non-zero if any plugin failed.
 Only Managed plugins installed with 'mf plugin install' from a repository
 are upgraded. Plugins installed from a local path have nothing to upgrade
 from: a bare run skips them silently, and naming one is an error (rebuild it
-instead). Plugins installed with --pin are skipped; run
-'mf plugin install <name> --force' to unpin. Plugins found only on PATH are
-not touched.
+instead). Plugins installed with --pin are skipped; naming one prints the
+'mf plugin install <source> --force' command that unpins it, with the
+source pointing at the repository it was installed from. Plugins found
+only on PATH are not touched.
 
 The new release is verified against its checksums.txt and swapped in
-atomically, as install does; a failed upgrade leaves the previous version
-installed. A new release without checksums is refused unless
---allow-unverified is passed on this run, even when the current version was
-installed unverified. There is no confirmation prompt: the repository is the
-one accepted at install.`,
+atomically, as install does; an upgrade that fails before the new package
+is swapped in (a failed download or checksum check, for example) leaves
+the previous version installed. A new release without checksums is refused
+unless --allow-unverified is passed on this run, even when the current
+version was installed unverified. There is no confirmation prompt: the
+repository is the one accepted at install.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return upgradePlugins(cmd, reg, args, allowUnverified)
 		},
@@ -155,7 +157,7 @@ func upgradeOne(cmd *cobra.Command, out io.Writer, reg *registry.Registry, t upg
 	case upgradePinned:
 		fmt.Fprintf(out, "%s pinned at %s, skipped", t.name, t.plugin.Manifest.Tag)
 		if t.named {
-			fmt.Fprintf(out, "; run 'mf plugin install %s --force' to unpin", t.name)
+			fmt.Fprintf(out, "; run 'mf plugin install %s --force' to unpin", installSourceFor(t.plugin.Manifest.RepoURL, t.name))
 		}
 		fmt.Fprintln(out)
 		return upgradeSkipped, nil
