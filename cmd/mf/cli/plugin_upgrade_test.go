@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -528,6 +529,8 @@ func TestPluginUpgradeBarePinnedIsSkippedWithoutHint(t *testing.T) {
 // test can install the plugin from a GitHub source without the network.
 func (f *upgradeFixture) serveAs(t *testing.T, forgeURL string) {
 	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	t.Setenv("GIT_CONFIG_COUNT", "1")
 	t.Setenv("GIT_CONFIG_KEY_0", "url."+f.repoURL+".insteadOf")
 	t.Setenv("GIT_CONFIG_VALUE_0", forgeURL)

@@ -36,10 +36,10 @@ only on PATH are not touched.
 The new release is verified against its checksums.txt and swapped in
 atomically, as install does; an upgrade that fails before the new package
 is swapped in (a failed download or checksum check, for example) leaves
-the previous version installed. A new release without checksums is refused unless
---allow-unverified is passed on this run, even when the current version was
-installed unverified. There is no confirmation prompt: the repository is the
-one accepted at install.`,
+the previous version installed. A new release without checksums is refused
+unless --allow-unverified is passed on this run, even when the current
+version was installed unverified. There is no confirmation prompt: the
+repository is the one accepted at install.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return upgradePlugins(cmd, reg, args, allowUnverified)
 		},
