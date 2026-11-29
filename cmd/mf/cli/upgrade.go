@@ -194,7 +194,7 @@ func confirmUpgrade(cmd *cobra.Command, env UpgradeEnv, tag, dir string) (bool, 
 // shellQuote renders s as one POSIX shell word, so the command confirmUpgrade
 // shows passes the same arguments mf upgrade does. A word made only of
 // characters the shell never treats specially is left as it is; anything
-// else is single-quoted, with each ' written as '\''.
+// else is single-quoted, with each single quote closed, escaped and reopened.
 func shellQuote(s string) string {
 	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@%+=:,./_-") == "" {
 		return s
