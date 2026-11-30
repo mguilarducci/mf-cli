@@ -15,7 +15,14 @@ permissions:
   contents: read
 
 jobs:
+  # A pull request that only touches docs/ skips unit and build. The `test`
+  # gate still reports, which a paths-ignore filter would not.
+  changes:
+    uses: mguilarducci/.github/.github/workflows/changes.yml@e0491aec54432895f281847159b29a6b33f5495a
+
   unit:
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
     strategy:
       matrix:
         runner: [ubuntu-latest, macos-latest, windows-latest]
@@ -34,6 +41,8 @@ jobs:
         run: go test -race -parallel=16 ./...
 
   build:
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -59,11 +68,11 @@ jobs:
     runs-on: ubuntu-latest
     permissions: {}
     needs:
+      - changes
       - unit
       - build
     if: ${{ always() }}
     steps:
       - name: Check dependencies
-        run: |
-          [ "${{ needs.unit.result }}" = "success" ]
-          [ "${{ needs.build.result }}" = "success" ]
+        if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: exit 1
