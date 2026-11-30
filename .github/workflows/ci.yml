@@ -15,14 +15,15 @@ permissions:
   contents: read
 
 jobs:
-  # A pull request that only touches docs/ skips unit and build. The `test`
-  # gate still reports, which a paths-ignore filter would not.
+  # A pull request that only touches docs/ skips unit and build; pushes and
+  # manual runs always run them. The `test` gate still reports, which a
+  # paths-ignore filter would not.
   changes:
-    uses: mguilarducci/.github/.github/workflows/changes.yml@e0491aec54432895f281847159b29a6b33f5495a
+    uses: mguilarducci/.github/.github/workflows/changes.yml@06f56cb2c9c3dc631b918207d6a88c1c455e2819
 
   unit:
     needs: changes
-    if: ${{ needs.changes.outputs.code == 'true' }}
+    if: ${{ github.event_name != 'pull_request' || needs.changes.outputs.code == 'true' }}
     strategy:
       matrix:
         runner: [ubuntu-latest, macos-latest, windows-latest]
@@ -42,7 +43,7 @@ jobs:
 
   build:
     needs: changes
-    if: ${{ needs.changes.outputs.code == 'true' }}
+    if: ${{ github.event_name != 'pull_request' || needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
