@@ -1,0 +1,9 @@
+# Path filters for dorny/paths-filter, shared by the CI workflows. A pull
+# request whose changed files all fall outside `code` skips the code checks.
+code:
+  - '**'
+  - '!docs/**'
+  - '!third_party/licenses/**'
+  - '!*.md'
+  - '!LICENSE'
+  - '!NOTICE'
