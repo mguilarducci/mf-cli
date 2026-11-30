@@ -15,36 +15,7 @@ permissions:
   contents: read
 
 jobs:
-  # Pull requests that only touch the paths excluded in
-  # .github/path-filters.yml skip lint. Other events always run.
-  changes:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      # Outside pull requests there is no filter result: run everything.
-      code: ${{ steps.filter.outputs.code || 'true' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: ${{ github.event_name == 'pull_request' }}
-        with:
-          sparse-checkout: .github/path-filters.yml
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
-        id: filter
-        if: ${{ github.event_name == 'pull_request' }}
-        with:
-          predicate-quantifier: every
-          filters: .github/path-filters.yml
-
-  # A job skipped by its `if:` reports success, so the required `lint` check
-  # still passes.
   lint:
-    needs: changes
-    if: ${{ needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

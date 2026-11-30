@@ -15,30 +15,31 @@ permissions:
   contents: read
 
 jobs:
-  # Pull requests that only touch the paths excluded in
-  # .github/path-filters.yml skip unit and build. Other events always run.
+  # A pull request that only touches docs, licenses or root Markdown files
+  # skips unit and build. Pushes to main and manual runs always run them. The
+  # `test` gate still reports, which a paths-ignore filter would not.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: read
       pull-requests: read
     outputs:
       # Outside pull requests there is no filter result: run everything.
       code: ${{ steps.filter.outputs.code || 'true' }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: ${{ github.event_name == 'pull_request' }}
-        with:
-          sparse-checkout: .github/path-filters.yml
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         if: ${{ github.event_name == 'pull_request' }}
         with:
           predicate-quantifier: every
-          filters: .github/path-filters.yml
+          filters: |
+            code:
+              - '**'
+              - '!docs/**'
+              - '!third_party/licenses/**'
+              - '!*.md'
+              - '!LICENSE'
+              - '!NOTICE'
 
   unit:
     needs: changes
