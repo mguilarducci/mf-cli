@@ -15,7 +15,8 @@ permissions:
   contents: read
 
 jobs:
-  # A pull request that only touches docs/ skips unit and build. Pushes to main
+  # A pull request that only touches docs, licenses or root Markdown files
+  # skips unit and build. Pushes to main
   # and manual runs always run them. The `test` gate still reports, which a
   # paths-ignore filter would not.
   changes:
@@ -36,6 +37,10 @@ jobs:
             code:
               - '**'
               - '!docs/**'
+              - '!third_party/licenses/**'
+              - '!*.md'
+              - '!LICENSE'
+              - '!NOTICE'
 
   unit:
     needs: changes
