@@ -1,7 +1,12 @@
 # Adapted from entireio/cli (MIT, see NOTICE). Signing, notarization, the S3
 # mirror, Homebrew/Scoop taps, nightlies and announcements are left out.
+#
+# Reusable Go release workflow for mf-cli and its plugins. It checks out the
+# `version` tag with full history and runs GoReleaser, pinned in the caller's
+# mise.toml, on the caller's .goreleaser.yaml with Go from the caller's go.mod.
+# It publishes with GITHUB_TOKEN, so the caller must grant `contents: write`.
+# The caller owns triggers, concurrency and permissions.
 name: Go release (reusable)
-
 on:
   workflow_call:
     inputs:
@@ -10,16 +15,11 @@ on:
         required: true
         type: string
 
-permissions:
-  contents: write
-
 jobs:
   release:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    env:
-      RELEASE_TAG: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,7 +38,10 @@ jobs:
         id: goreleaser
         run: |
           version=$(sed -n "s/^goreleaser = '\(.*\)'$/\1/p" mise.toml)
-          [ -n "$version" ] || { echo "could not read the goreleaser version from mise.toml" >&2; exit 1; }
+          if [ -z "$version" ]; then
+            echo "could not read the goreleaser version from mise.toml" >&2
+            exit 1
+          fi
           echo "version=v$version" >> "$GITHUB_OUTPUT"
 
       - name: Run GoReleaser
@@ -48,5 +51,5 @@ jobs:
           version: ${{ steps.goreleaser.outputs.version }}
           args: release --clean
         env:
-          GORELEASER_CURRENT_TAG: ${{ env.RELEASE_TAG }}
+          GORELEASER_CURRENT_TAG: ${{ inputs.version }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

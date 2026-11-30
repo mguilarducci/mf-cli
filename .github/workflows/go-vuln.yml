@@ -1,11 +1,12 @@
 # Adapted from entireio/cli (MIT, see NOTICE).
+#
+# Reusable Go vulnerability scan for mf-cli and its plugins. It runs the
+# caller's `mise run lint:vuln`, with Go from the caller's go.mod and
+# govulncheck pinned in the caller's mise.toml. The caller owns triggers,
+# concurrency and permissions.
 name: Go vuln (reusable)
-
 on:
   workflow_call:
-
-permissions:
-  contents: read
 
 jobs:
   govulncheck:
@@ -13,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
