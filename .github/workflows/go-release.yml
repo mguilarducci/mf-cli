@@ -4,8 +4,9 @@
 # Reusable Go release workflow for mf-cli and its plugins. It checks out the
 # `version` tag with full history and runs GoReleaser, pinned in the caller's
 # mise.toml, on the caller's .goreleaser.yaml with Go from the caller's go.mod.
-# It publishes with GITHUB_TOKEN, so the caller must grant `contents: write`.
-# The caller owns triggers, concurrency and permissions.
+# The job publishes with GITHUB_TOKEN and needs `contents: write`, which the
+# caller must grant. Otherwise the caller owns triggers, concurrency,
+# permissions and the required-check gate.
 name: Go release (reusable)
 on:
   workflow_call:

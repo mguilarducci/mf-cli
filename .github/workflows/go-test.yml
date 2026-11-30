@@ -1,4 +1,5 @@
-# Adapted from entireio/cli (MIT, see NOTICE).
+# Adapted from entireio/cli and entireio/entire-brain via mf-digisac (MIT, see
+# NOTICE).
 #
 # Reusable Go test workflow for mf-cli and its plugins: unit tests on three
 # OSes and a cross-build of every release target. It runs in the caller's
@@ -22,7 +23,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      # Same as `mise run test:ci` plus -parallel=16, inlined so it also runs
+      # Same as mf-cli's `mise run test:ci` plus -parallel=16, inlined so it also runs
       # on Windows, where mise's sh file tasks are not available.
       - name: Unit tests
         run: go test -race -parallel=16 ./...

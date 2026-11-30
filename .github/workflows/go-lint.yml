@@ -2,7 +2,8 @@
 #
 # Reusable Go lint workflow for mf-cli and its plugins. It runs the caller's
 # `mise run lint`, then golangci-lint-action with the version pinned in the
-# caller's mise.toml. The caller owns triggers, concurrency and permissions.
+# caller's mise.toml. The caller owns triggers, concurrency, permissions and
+# the required-check gate.
 name: Go lint (reusable)
 on:
   workflow_call:
