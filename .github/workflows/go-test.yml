@@ -4,7 +4,7 @@
 # OSes and a cross-build of every release target. It runs in the caller's
 # context, so the Go version comes from the caller's go.mod. The caller owns
 # triggers, concurrency, permissions and the required-check gate.
-name: Test
+name: Go test (reusable)
 on:
   workflow_call:
 

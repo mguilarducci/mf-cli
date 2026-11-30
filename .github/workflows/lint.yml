@@ -18,7 +18,8 @@ jobs:
     uses: ./.github/workflows/go-lint.yml
 
   # Required status check: the called job reports as `go-lint / lint`, so this
-  # gate keeps the `lint` check name the ruleset points at.
+  # gate keeps the `lint` check name the ruleset points at. go-lint always
+  # runs, so anything but success (a skip included) fails the gate.
   lint:
     runs-on: ubuntu-latest
     permissions: {}
@@ -26,6 +27,6 @@ jobs:
       - go-lint
     if: ${{ always() }}
     steps:
-      - name: Check dependencies
-        if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+      - name: Check go-lint
+        if: ${{ needs.go-lint.result != 'success' }}
         run: exit 1
