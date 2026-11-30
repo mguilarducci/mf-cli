@@ -15,7 +15,35 @@ permissions:
   contents: read
 
 jobs:
+  # A pull request that only touches docs, licenses or root Markdown files
+  # skips unit and build. Pushes to main and manual runs always run them. The
+  # `test` gate still reports, which a paths-ignore filter would not.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      # Outside pull requests there is no filter result: run everything.
+      code: ${{ steps.filter.outputs.code || 'true' }}
+    steps:
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        if: ${{ github.event_name == 'pull_request' }}
+        with:
+          predicate-quantifier: every
+          filters: |
+            code:
+              - '**'
+              - '!docs/**'
+              - '!third_party/licenses/**'
+              - '!*.md'
+              - '!LICENSE'
+              - '!NOTICE'
+
   unit:
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
     strategy:
       matrix:
         runner: [ubuntu-latest, macos-latest, windows-latest]
@@ -34,6 +62,8 @@ jobs:
         run: go test -race -parallel=16 ./...
 
   build:
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -59,11 +89,11 @@ jobs:
     runs-on: ubuntu-latest
     permissions: {}
     needs:
+      - changes
       - unit
       - build
     if: ${{ always() }}
     steps:
       - name: Check dependencies
-        run: |
-          [ "${{ needs.unit.result }}" = "success" ]
-          [ "${{ needs.build.result }}" = "success" ]
+        if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: exit 1
