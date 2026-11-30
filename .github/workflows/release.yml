@@ -18,6 +18,6 @@ jobs:
   release:
     permissions:
       contents: write
-    uses: ./.github/workflows/reusable-release.yml
+    uses: ./.github/workflows/go-release.yml
     with:
       version: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}

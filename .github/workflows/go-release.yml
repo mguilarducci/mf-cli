@@ -1,6 +1,6 @@
 # Adapted from entireio/cli (MIT, see NOTICE). Signing, notarization, the S3
 # mirror, Homebrew/Scoop taps, nightlies and announcements are left out.
-name: Release
+name: Go release (reusable)
 
 on:
   workflow_call:

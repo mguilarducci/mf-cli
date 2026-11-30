@@ -1,5 +1,5 @@
 # Adapted from entireio/cli (MIT, see NOTICE).
-name: Vuln
+name: Go vuln (reusable)
 
 on:
   workflow_call:
