@@ -1,0 +1,56 @@
+# Adapted from entireio/cli (MIT, see NOTICE). Signing, notarization, the S3
+# mirror, Homebrew/Scoop taps, nightlies and announcements are left out.
+#
+# Reusable Go release workflow for mf-cli and its plugins. It checks out the
+# `version` tag with full history and runs GoReleaser, pinned in the caller's
+# mise.toml, on the caller's .goreleaser.yaml with Go from the caller's go.mod.
+# The job publishes with GITHUB_TOKEN and needs `contents: write`, which the
+# caller must grant. Otherwise the caller owns triggers, concurrency,
+# permissions and the required-check gate.
+name: Go release (reusable)
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "Release tag (semver with v prefix, e.g. v1.2.3)"
+        required: true
+        type: string
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.version }}
+
+      - uses: jdx/mise-action@f10502fc09dadecfefb962fff68ce77213930204 # v4
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          cache: false
+          go-version-file: go.mod
+
+      - name: Resolve GoReleaser version
+        id: goreleaser
+        run: |
+          version=$(sed -n "s/^goreleaser = '\(.*\)'$/\1/p" mise.toml)
+          if [ -z "$version" ]; then
+            echo "could not read the goreleaser version from mise.toml" >&2
+            exit 1
+          fi
+          echo "version=v$version" >> "$GITHUB_OUTPUT"
+
+      - name: Run GoReleaser
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
+        with:
+          distribution: goreleaser
+          version: ${{ steps.goreleaser.outputs.version }}
+          args: release --clean
+        env:
+          GORELEASER_CURRENT_TAG: ${{ inputs.version }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
