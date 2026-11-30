@@ -3,7 +3,7 @@
 # Reusable Go vulnerability scan for mf-cli and its plugins. It runs the
 # caller's `mise run lint:vuln`, with Go from the caller's go.mod and
 # govulncheck pinned in the caller's mise.toml. The caller owns triggers,
-# concurrency and permissions.
+# concurrency, permissions and the required-check gate.
 name: Go vuln (reusable)
 on:
   workflow_call:
