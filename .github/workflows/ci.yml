@@ -16,9 +16,8 @@ permissions:
 
 jobs:
   # A pull request that only touches docs, licenses or root Markdown files
-  # skips unit and build. Pushes to main
-  # and manual runs always run them. The `test` gate still reports, which a
-  # paths-ignore filter would not.
+  # skips unit and build. Pushes to main and manual runs always run them. The
+  # `test` gate still reports, which a paths-ignore filter would not.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
