@@ -1,5 +1,3 @@
-# Adapted from entireio/cli (MIT, see NOTICE). Signing, notarization, the S3
-# mirror, Homebrew/Scoop taps, nightlies and announcements are left out.
 name: Release
 
 on:
@@ -16,41 +14,10 @@ on:
 permissions:
   contents: write
 
-env:
-  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.version || github.ref_name }}
-
 jobs:
   release:
-    runs-on: ubuntu-latest
     permissions:
       contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          ref: ${{ env.RELEASE_TAG }}
-
-      - uses: jdx/mise-action@f10502fc09dadecfefb962fff68ce77213930204 # v4
-
-      - name: Setup Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          cache: false
-          go-version-file: go.mod
-
-      - name: Resolve GoReleaser version
-        id: goreleaser
-        run: |
-          version=$(sed -n "s/^goreleaser = '\(.*\)'$/\1/p" mise.toml)
-          [ -n "$version" ] || { echo "could not read the goreleaser version from mise.toml" >&2; exit 1; }
-          echo "version=v$version" >> "$GITHUB_OUTPUT"
-
-      - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
-        with:
-          distribution: goreleaser
-          version: ${{ steps.goreleaser.outputs.version }}
-          args: release --clean
-        env:
-          GORELEASER_CURRENT_TAG: ${{ env.RELEASE_TAG }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    uses: ./.github/workflows/go-release.yml
+    with:
+      version: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
