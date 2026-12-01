@@ -4,16 +4,38 @@
 # Reusable Go test workflow for mf-cli and its plugins: unit tests on three
 # OSes and a cross-build of every release target. It runs in the caller's
 # context, so the Go version comes from the caller's go.mod. The caller owns
-# triggers, concurrency, permissions and the required-check gate.
+# triggers, concurrency, permissions and the required-check gate. Each runner
+# is an input, so a caller can move one job to another runner (for example a
+# third-party macOS runner) and keep the rest on GitHub-hosted runners.
 name: Go test (reusable)
 on:
   workflow_call:
+    inputs:
+      linux-runner:
+        description: Runner for the Linux unit tests.
+        type: string
+        default: ubuntu-latest
+      macos-runner:
+        description: Runner for the macOS unit tests.
+        type: string
+        default: macos-latest
+      windows-runner:
+        description: Runner for the Windows unit tests.
+        type: string
+        default: windows-latest
+      build-runner:
+        description: Runner for the cross-build of every release target.
+        type: string
+        default: ubuntu-latest
 
 jobs:
   unit:
     strategy:
       matrix:
-        runner: [ubuntu-latest, macos-latest, windows-latest]
+        runner:
+          - ${{ inputs.linux-runner }}
+          - ${{ inputs.macos-runner }}
+          - ${{ inputs.windows-runner }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
@@ -29,7 +51,7 @@ jobs:
         run: go test -race -parallel=16 ./...
 
   build:
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.build-runner }}
     timeout-minutes: 10
     strategy:
       matrix:
